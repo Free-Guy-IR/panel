@@ -343,7 +343,7 @@ async def release_user(
     user_id: int,
     forget: bool = Query(default=False, description="Also drop their history, so they start from the first step"),
     db: AsyncSession = Depends(get_db),
-    admin: AdminDetails = Depends(require_permission("settings", "modify")),
+    admin: AdminDetails = Depends(require_permission("settings", "update")),
 ):
     """Lift whatever is in force on this user, and put back what was there.
 

@@ -26,7 +26,7 @@ from app.fork.jobs.status_review import (
     remove_on_hold_users_under_lock,
     start_on_hold_users_under_lock,
 )
-from app.fork.jobs.usage_limits import limit_users_under_lock
+from app.fork.jobs.usage_limits import limit_users_under_lock, start_on_hold_plans
 from app.fork.proxy_secrets.locks import NamedLockMissing
 from app.jobs.dependencies import SYSTEM_ADMIN
 from app.models.settings import OnHoldTimeoutAction, Webhook
@@ -74,6 +74,8 @@ async def apply_status_changes(db: AsyncSession, users: list[User], status: User
     clean_chart_data = (await general_settings()).usage.reset_usage_clean_chart_data if next_plan_users else False
 
     if plain_users:
+        if status == UserStatus.limited:
+            await start_on_hold_plans(db, plain_users)
         if status in (UserStatus.expired, UserStatus.limited):
             await update_users_status(db, plain_users, status)
         await sync_users(plain_users)
