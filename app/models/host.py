@@ -1,3 +1,4 @@
+import typing
 from copy import deepcopy
 from enum import Enum
 from ipaddress import ip_address, ip_network
@@ -7,8 +8,10 @@ from typing import Any
 from pydantic import (
     AliasChoices,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    TypeAdapter,
     ValidationError,
     field_serializer,
     field_validator,
@@ -956,6 +959,26 @@ class WireGuardHostOverrides(BaseModel):
         return normalized or None
 
 
+_STORED_KEEPALIVE = TypeAdapter(int)
+
+
+def _clamp_stored_wireguard_keepalive(value):
+    if not isinstance(value, dict):
+        return value
+    try:
+        keepalive = _STORED_KEEPALIVE.validate_python(value.get("keepalive_seconds"))
+    except ValidationError:
+        return value
+    if keepalive > WIREGUARD_MAX_KEEPALIVE:
+        return {**value, "keepalive_seconds": WIREGUARD_MAX_KEEPALIVE}
+    return value
+
+
+StoredWireGuardHostOverrides = typing.Annotated[
+    WireGuardHostOverrides | None, BeforeValidator(_clamp_stored_wireguard_keepalive)
+]
+
+
 class OpenVPNHostOverrides(BaseModel):
     """Optional per-host DNS override for OpenVPN subscription output.
 
@@ -1012,7 +1035,7 @@ class BaseHost(BaseModel):
     ech: ECHSettings | None = Field(default=None)
     pinned_peer_cert_sha256: str | None = Field(default=None)
     verify_peer_cert_by_name: set[str] | None = Field(default_factory=set)
-    wireguard_overrides: WireGuardHostOverrides | None = Field(None)
+    wireguard_overrides: StoredWireGuardHostOverrides = Field(None)
     openvpn_overrides: OpenVPNHostOverrides | None = Field(None)
     subscription_templates: SubscriptionTemplates | None = Field(None)
     final_mask_settings: FinalMask | None = Field(None)
@@ -1041,6 +1064,8 @@ class BaseHost(BaseModel):
 
 
 class CreateHost(BaseHost):
+    wireguard_overrides: WireGuardHostOverrides | None = Field(None)
+
     @field_validator("remark", mode="after")
     def validate_remark(cls, v):
         if not v:
