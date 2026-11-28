@@ -242,3 +242,83 @@ def test_control_a_disabled_user_whose_plan_started_keeps_its_expire(access_toke
         assert (stored.status, stored.expire, stored.on_hold_expire_duration) == (UserStatus.limited, expire, None)
     finally:
         client.delete(f"/api/user/{username}", headers=auth_headers(access_token))
+
+
+def _login(username: str, password: str) -> str:
+    response = client.post(
+        "/api/admin/token",
+        data={"username": username, "password": password, "grant_type": "password"},
+    )
+    assert response.status_code == status.HTTP_200_OK
+    return response.json()["access_token"]
+
+
+def _role_capping_expire_at_one_day(access_token: str) -> dict:
+    return _ok(
+        client.post(
+            "/api/admin-role",
+            headers=auth_headers(access_token),
+            json={
+                "name": unique_name("one_day_reseller"),
+                "permissions": {"users": {"create": True, "read": True, "update": True, "delete": True}},
+                "limits": {
+                    "max_users": None,
+                    "data_limit_min": None,
+                    "data_limit_max": 10 * ONE_MB,
+                    "expire_min": None,
+                    "expire_max": ONE_DAY,
+                    "min_hwid_per_user": None,
+                    "max_hwid_per_user": None,
+                },
+                "features": {"can_use_reset_strategy": True, "can_use_next_plan": True},
+                "access": {"require_template": False, "allowed_template_ids": None, "allowed_group_ids": None},
+            },
+        )
+    )
+
+
+def test_a_reseller_capped_at_one_day_cannot_reach_a_user_that_never_expires_by_disable_lower_enable_raise(
+    access_token,
+):
+    role = _role_capping_expire_at_one_day(access_token)
+    admin = create_admin(access_token, role_id=role["id"])
+    username = unique_name("reseller_chain")
+    try:
+        token = _login(admin["username"], admin["password"])
+        headers = auth_headers(token)
+        created = _ok(
+            client.post(
+                "/api/user",
+                headers=headers,
+                json={
+                    "username": username,
+                    "proxy_settings": {},
+                    "status": "on_hold",
+                    "on_hold_expire_duration": ONE_DAY,
+                    "data_limit": ONE_MB,
+                    "data_limit_reset_strategy": "no_reset",
+                },
+            )
+        )
+        user_id = created["id"]
+        _write(user_id, used_traffic=ONE_MB // 2)
+
+        _ok(client.put(f"/api/user/{username}/disabled", headers=headers, json={"disabled": True}))
+        _ok(client.put(f"/api/user/{username}", headers=headers, json={"data_limit": ONE_MB // 4}))
+        window = [datetime.now(UTC)]
+        _ok(client.put(f"/api/user/{username}/disabled", headers=headers, json={"disabled": False}))
+        window.append(datetime.now(UTC))
+        enabled = _stored(user_id)
+        raised = _ok(client.put(f"/api/user/{username}", headers=headers, json={"data_limit": RAISED}))
+
+        assert (enabled.status, enabled.on_hold_expire_duration) == (UserStatus.limited, None), enabled
+        assert _started_inside(enabled.expire, window), enabled
+        assert raised["status"] == "active", raised
+        assert raised["expire"] is not None, f"reseller capped at {ONE_DAY}s holds {username} active with no expire"
+        expire = _aware(datetime.fromisoformat(raised["expire"]))
+        assert expire == enabled.expire
+        assert expire - window[-1] <= timedelta(seconds=ONE_DAY) + CLOCK_SLACK, (window, raised["expire"])
+    finally:
+        client.delete(f"/api/user/{username}", headers=auth_headers(access_token))
+        delete_admin(access_token, admin["username"])
+        client.delete(f"/api/admin-role/{role['id']}", headers=auth_headers(access_token))
