@@ -80,6 +80,7 @@ async def test_apply_status_changes_syncs_plain_users_in_one_call():
 async def test_apply_status_changes_resets_next_plan_users_separately():
     next_plan = SimpleNamespace(data_limit=1)
     plain = _user(1)
+    plain.status = UserStatus.active
     planned = _user(2, next_plan=next_plan)
     reset_user = _user(2)
     reset_user.status = UserStatus.active

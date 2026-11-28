@@ -1,14 +1,39 @@
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import bindparam, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app.db import GetDB
-from app.db.crud.user import _review_user_select_stmt
+from app.db.crud.user import _review_user_select_stmt, _safe_on_hold_expire_duration
 from app.db.models import User, UserStatus
 
 USER_LIMIT_BATCH_SIZE = 500
 LIMITABLE_STATUSES = (UserStatus.active, UserStatus.on_hold)
+
+
+async def start_on_hold_plans(db: AsyncSession, users: Iterable[User]) -> None:
+    on_hold = [user for user in users if user.status == UserStatus.on_hold]
+    if not on_hold:
+        return
+    now = datetime.now(UTC)
+    params = []
+    for user in on_hold:
+        duration = _safe_on_hold_expire_duration(user.on_hold_expire_duration)
+        expire_time = now + timedelta(seconds=duration) if duration is not None else None
+        params.append({"u_id": user.id, "u_expire": expire_time})
+    await db.execute(
+        update(User.__table__)
+        .where(User.__table__.c.id == bindparam("u_id"))
+        .values(expire=bindparam("u_expire"), on_hold_expire_duration=None, on_hold_timeout=None)
+        .execution_options(synchronize_session=False),
+        params,
+    )
+    for user, param in zip(on_hold, params, strict=True):
+        set_committed_value(user, "_expire", param["u_expire"])
+        set_committed_value(user, "on_hold_expire_duration", None)
+        set_committed_value(user, "on_hold_timeout", None)
 
 
 async def _lock_limitable_users(db: AsyncSession, user_ids: list[int], statuses: tuple[UserStatus, ...]) -> list[User]:
