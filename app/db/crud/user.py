@@ -1400,13 +1400,13 @@ async def modify_user(
 
     await refresh_user_state_for_update(db, db_user, MODIFY_STATUS_KEYS)
 
-    limit_once_the_plan_starts = False
+    status_once_the_plan_starts = None
     if modify.status is not None:
         if modify.status == UserStatus.active and db_user.status == UserStatus.disabled:
             db_user.status = _resolve_enabled_user_status(db_user)
             if db_user.status == UserStatus.limited and plan_never_started(db_user):
                 db_user.status = UserStatus.on_hold
-                limit_once_the_plan_starts = True
+                status_once_the_plan_starts = UserStatus.limited
         else:
             db_user.status = modify.status
 
@@ -1434,13 +1434,16 @@ async def modify_user(
         db_user.data_limit = modify.data_limit or None
         if db_user.status not in [UserStatus.expired, UserStatus.disabled]:
             if not db_user.data_limit or db_user.used_traffic < db_user.data_limit:
-                if db_user.status != UserStatus.on_hold:
+                status_once_the_plan_starts = None
+                if db_user.status == UserStatus.limited and plan_never_started(db_user):
+                    db_user.status = UserStatus.on_hold
+                    status_once_the_plan_starts = UserStatus.active
+                elif db_user.status != UserStatus.on_hold:
                     db_user.status = UserStatus.active
-                limit_once_the_plan_starts = False
 
                 remove_usage_reminder = True
             elif db_user.status == UserStatus.on_hold:
-                limit_once_the_plan_starts = True
+                status_once_the_plan_starts = UserStatus.limited
             else:
                 db_user.status = UserStatus.limited
 
@@ -1458,9 +1461,9 @@ async def modify_user(
     if modify.on_hold_expire_duration is not None:
         db_user.on_hold_expire_duration = modify.on_hold_expire_duration
 
-    if limit_once_the_plan_starts:
+    if status_once_the_plan_starts is not None:
         await start_on_hold_plans(db, [db_user])
-        db_user.status = UserStatus.limited
+        db_user.status = status_once_the_plan_starts
 
     if modify.hwid_limit is not None:
         db_user.hwid_limit = modify.hwid_limit
@@ -1505,10 +1508,31 @@ async def _reset_users_traffic_and_log(
     adding to `used_traffic` meanwhile, and logging a stale value then writing 0 drops that traffic from both the
     new period and the lifetime total. The rows are locked first (PostgreSQL/MySQL); on SQLite the INSERT is the
     first write, so it takes the write lock before it reads them."""
+    from app.fork.jobs.usage_limits import start_held_plans
+
     if not user_ids:
         return
     selected = _explicit_ids(User.id, user_ids)
-    await db.execute(select(User.id).where(selected).order_by(User.id).with_for_update())
+    locked = await db.execute(
+        select(User.id, User.status, User.expire, User.on_hold_expire_duration)
+        .where(selected)
+        .order_by(User.id)
+        .with_for_update()
+    )
+    never_started_limited = (
+        User.status == UserStatus.limited,
+        User.expire.is_(None),
+        User.on_hold_expire_duration.isnot(None),
+    )
+    await start_held_plans(
+        db,
+        [
+            (user_id, duration)
+            for user_id, status, expire, duration in locked.all()
+            if status == UserStatus.limited and expire is None and duration is not None
+        ],
+        still_matching=never_started_limited,
+    )
 
     reset_at = bindparam("reset_at", datetime.now(UTC), type_=UserUsageResetLogs.reset_at.type)
     await db.execute(

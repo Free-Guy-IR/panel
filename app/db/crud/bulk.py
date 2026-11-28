@@ -106,6 +106,15 @@ async def reset_all_users_data_usage(
     await _hold_write_lock_without_row_locks(db)
     condition = user_ids.whereclause if user_ids.whereclause is not None else true()
     targets = sorted(await _lock_matching_rows(db, condition, (User.id,)))
+    never_started_limited = (
+        condition,
+        User.status == UserStatus.limited,
+        User.expire.is_(None),
+        User.on_hold_expire_duration.isnot(None),
+    )
+    held = select(User.id, User.on_hold_expire_duration).where(*never_started_limited).order_by(User.id)
+    for statement in locked_targets(held, targets):
+        await start_held_plans(db, await read_committed_rows(db, statement), still_matching=never_started_limited)
     for statement in locked_targets(reset_users, targets):
         await db.execute(statement)
 
@@ -635,6 +644,17 @@ async def update_users_datalimit(
         await db.commit()
         return [], 0
     await _reject_out_of_range_locked_targets(db, locked, "data_limit", bulk_model.amount)
+
+    freed_holds = (
+        *target_conditions,
+        User.status == UserStatus.limited,
+        User.data_limit + bulk_model.amount > User.used_traffic,
+        User.expire.is_(None),
+        User.on_hold_expire_duration.isnot(None),
+    )
+    for chunk in _id_chunks(sorted(locked)):
+        held = on_primary_key(select(User.id, User.on_hold_expire_duration)).where(User.id.in_(chunk), *freed_holds)
+        await start_held_plans(db, await read_committed_rows(db, held), still_matching=freed_holds)
 
     status_cases = [
         (
