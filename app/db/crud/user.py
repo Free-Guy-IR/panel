@@ -1509,30 +1509,19 @@ async def _reset_users_traffic_and_log(
     new period and the lifetime total. The rows are locked first (PostgreSQL/MySQL); on SQLite the INSERT is the
     first write, so it takes the write lock before it reads them."""
     from app.fork.jobs.usage_limits import start_held_plans
+    from app.fork.proxy_secrets.locks import read_committed_rows
 
     if not user_ids:
         return
     selected = _explicit_ids(User.id, user_ids)
-    locked = await db.execute(
-        select(User.id, User.status, User.expire, User.on_hold_expire_duration)
-        .where(selected)
-        .order_by(User.id)
-        .with_for_update()
-    )
+    await db.execute(select(User.id).where(selected).order_by(User.id).with_for_update())
     never_started_limited = (
         User.status == UserStatus.limited,
         User.expire.is_(None),
         User.on_hold_expire_duration.isnot(None),
     )
-    await start_held_plans(
-        db,
-        [
-            (user_id, duration)
-            for user_id, status, expire, duration in locked.all()
-            if status == UserStatus.limited and expire is None and duration is not None
-        ],
-        still_matching=never_started_limited,
-    )
+    held = select(User.id, User.on_hold_expire_duration).where(selected, *never_started_limited).order_by(User.id)
+    await start_held_plans(db, await read_committed_rows(db, held), still_matching=never_started_limited)
 
     reset_at = bindparam("reset_at", datetime.now(UTC), type_=UserUsageResetLogs.reset_at.type)
     await db.execute(
