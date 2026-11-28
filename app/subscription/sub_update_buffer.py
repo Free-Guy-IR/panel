@@ -76,10 +76,10 @@ async def queue_user_sub_update(user_id: int, user_agent: str, ip: str | None = 
     if should_flush:
         task = asyncio.create_task(flush_user_sub_updates(), name="sub_update_flush")
         _background_flushes.add(task)
-        task.add_done_callback(_forget_background_flush)
+        task.add_done_callback(_background_flush_done)
 
 
-def _forget_background_flush(task: asyncio.Task) -> None:
+def _background_flush_done(task: asyncio.Task) -> None:
     _background_flushes.discard(task)
     if not task.cancelled():
         task.exception()
@@ -95,6 +95,7 @@ async def flush_user_sub_updates() -> int:
                     return written
                 batch = _pending[:FLUSH_BATCH_SIZE]
                 del _pending[:FLUSH_BATCH_SIZE]
+            committed = False
             try:
                 async with GetDB() as db:
                     # Users can be deleted after their subscription request was queued.
@@ -113,27 +114,21 @@ async def flush_user_sub_updates() -> int:
                     if live_records:
                         await db.execute(insert(UserSubscriptionUpdate.__table__), live_records)
                     await db.commit()
+                    committed = True
                 written += len(live_records)
-            except BaseException:
-                async with _lock:
-                    _pending[0:0] = batch
-                    overflow = len(_pending) - _MAX_BUFFER
-                    if overflow > 0:
-                        del _pending[:overflow]
-                logger.exception("Failed to flush %s buffered subscription updates", len(batch))
+            except BaseException as exc:
+                if not committed:
+                    _requeue(batch)
+                if isinstance(exc, Exception):
+                    logger.exception("Failed to flush %s buffered subscription updates", len(batch))
                 raise
 
 
-async def flush_before_read(wait_seconds: float = READ_FLUSH_WAIT_SECONDS) -> None:
-    flush = asyncio.create_task(flush_user_sub_updates(), name="sub_update_read_flush")
-    _background_flushes.add(flush)
-    flush.add_done_callback(_forget_background_flush)
-    try:
-        await asyncio.wait_for(asyncio.shield(flush), wait_seconds)
-    except TimeoutError:
-        logger.warning("Subscription-update flush still running after %ss; reading committed rows", wait_seconds)
-    except Exception:
-        logger.warning("Subscription-update flush failed; reading committed rows")
+def _requeue(batch: list[dict[str, Any]]) -> None:
+    _pending[0:0] = batch
+    overflow = len(_pending) - _MAX_BUFFER
+    if overflow > 0:
+        del _pending[:overflow]
 
 
 async def _flush_loop() -> None:
@@ -145,6 +140,18 @@ async def _flush_loop() -> None:
             raise
         except Exception:
             logger.exception("Periodic subscription-update flush failed")
+
+
+async def flush_before_read(wait_seconds: float = READ_FLUSH_WAIT_SECONDS) -> None:
+    flush = asyncio.create_task(flush_user_sub_updates(), name="sub_update_read_flush")
+    _background_flushes.add(flush)
+    flush.add_done_callback(_background_flush_done)
+    try:
+        await asyncio.wait_for(asyncio.shield(flush), wait_seconds)
+    except TimeoutError:
+        logger.warning("Subscription-update flush still running after %ss; reading committed rows", wait_seconds)
+    except Exception:
+        logger.warning("Subscription-update flush failed; reading committed rows")
 
 
 @on_startup

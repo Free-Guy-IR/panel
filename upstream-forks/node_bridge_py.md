@@ -112,7 +112,8 @@ are still the only upstream commits in no final release, so none is held.
 Released upstream commits the fork owes. The queue is empty. It was empty from 2026-11-11 to 2026-11-21 too, when
 #24 9fa9f264cde1 and #26 779f9b9b1df9 were already under Ported by design, on fork main 5b21adc6b961 (tag v0.10.0,
 label `0.10.0+singbox.1`). From 2026-11-21 to 2026-11-22 it held the four code commits of upstream v0.11.0 to v0.11.2,
-owed under the decision 2026-11-21-main-bridge-rollout-pin below while the panel kept bridge 0.10.0. Since 2026-11-22
+owed under the decision 2026-11-21-main-bridge-rollout-pin while the panel kept bridge 0.10.0; that decision ended on
+2026-11-28 with nothing waiting under it, and its record was removed from Owner decisions that day. Since 2026-11-22
 fork main 3eb396cbfb0f (label `0.11.2+singbox.1`) carries all four: 94dfc3abdc5e through its cherry-pick 1fc6d040e6fd,
 which the gate counts as ported, and e27d6fca5bb7, f851bbea3e3b and 959651999c76 under Ported by design above. The
 panel's integration branch integrate/v5.34.28 pins 3eb396cbfb0f since its head 0b3f5b8a8.
@@ -121,11 +122,9 @@ panel's integration branch integrate/v5.34.28 pins 3eb396cbfb0f since its head 0
 
 Dated acceptances that let a security port wait, in the format of the panel's UPSTREAM_SYNC.md.
 
-- `2026-11-21-main-bridge-rollout-pin` main decided on 2026-11-21 (UTC), under the owner's standing delegation, in its brief to the forks-ledger agent: the panel keeps bridge fork tag v0.10.0 (5b21adc6b961) through the CP1 and CP2 production rollout, whose release-image artifact check (gate G3 of the rollout checklist) expects that commit, while upstream v0.11.0 to v0.11.2 is ported on the fork bridge branch port/bridge-v0.11.2. The panel's UPSTREAM_SYNC.md records the same decision for upstream-bridge-waiver.toml. The released security commits it lists wait in the Port queue only under it, and the gate fails on any of them still unported after the date. On 2026-11-23 fork main 3eb396cbfb0f carries all three and they are recorded under Ported by design, so none waits under this decision any more, and the panel's UPSTREAM_SYNC.md supersedes it with 2026-11-22-main-bridge-pin-0.11.2. It covers
-  `e27d6fca5bb7d88e762ef943e7466827d6a72810`
-  `f851bbea3e3bc36db089903045301ece1ce49dee`
-  `959651999c76bea26656e5759e32c467b6c69738`
-  until: 2026-11-28
+No decision is running. The last one, 2026-11-21-main-bridge-rollout-pin, ended on 2026-11-28 with nothing waiting
+under it, since the three security commits it listed are under Ported by design from 2026-11-23, and its record was
+removed that day; it is in this file's git history.
 
 ## Behaviour changes the panel takes with this bridge pin (not read by the gate)
 

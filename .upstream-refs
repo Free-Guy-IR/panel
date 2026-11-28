@@ -1,5 +1,6 @@
 ac167e4244f1c9fcaeab6ffaf37768832f24b469 upstream/amaziaWG
 1ad2a186348bb5913b2f873bd3684babb8598885 upstream/coderabbit/improve-changed-function-docstrings/1c06464e
+b9c14121cff3de45a547708f89712559eacd0e5d upstream/dashboard-liquid-navigation
 4c2c8a6705a450d886092181e8614c730c4a7fec upstream/dependabot/github_actions/dev/github/codeql-action-4.39.3
 6fdcc389a2ad72eec1b044316e1ea2b957484623 upstream/dependabot/uv/certifi-2026.10.19
 3b836fd76eeff8b8656c2796a1347d223971c622 upstream/dependabot/uv/dev/asyncmy-0.2.17
@@ -7,15 +8,21 @@ ac167e4244f1c9fcaeab6ffaf37768832f24b469 upstream/amaziaWG
 e2707d99064e75acd1ea4d8e1d9bb4542906c5e8 upstream/dependabot/uv/dev/cryptography-50.0.2
 b021d6f7be94bb5c7dc57cf6a648d4b89584e776 upstream/dependabot/uv/dev/fastapi-0.142.2
 3d1a1a3605f527dd765064a0aa4992a00db0bc71 upstream/dependabot/uv/dev/fastapi-0.162.0
+49e9530c04c5af187afd05308615bba428a37ffb upstream/dependabot/uv/dev/fastapi-0.162.5
+85a2d9ede23b420ea673f44a5c03352436140060 upstream/dependabot/uv/dev/nats-py-2.17.0
 c2f11949395d013dae4df8e2316b2e4a13d8c9e3 upstream/dependabot/uv/dev/psycopg-binary--gte-3.3.8
+61d85d3c153559e5181c05e9c3ad4a33ce05ade1 upstream/dependabot/uv/dev/psycopg-binary--gte-3.3.9
+e6df76721a67f440138f8a5e8243ac42193d0dd6 upstream/dependabot/uv/dev/pydantic-2.14.4
 6759a6e3db38103b4b8588b37931df4bc0018f48 upstream/dependabot/uv/dev/pydantic-settings-2.16.1
 654e6280de32defd60b3924d8f677ba184fac3c1 upstream/dependabot/uv/dev/pytest-asyncio-1.4.1.post1
+61888a2de6d2cc0fd9fc4d49145f8c785097a6f8 upstream/dependabot/uv/dev/pytest-asyncio-1.5.0
 19611f74522391cc2e8239591aaadc7ea8ebcb2a upstream/dependabot/uv/dev/python-dateutil-3.0.0
 1872a7317f84e1a8e1eb6759fcd486486177fa5b upstream/dependabot/uv/dev/python-multipart-0.0.33
 59a347e6517ec9888ffb21102b954430d492b6b4 upstream/dependabot/uv/dev/ruff-0.16.10
 2f60c83098103ebf36d7b833f893309c883bc8d7 upstream/dependabot/uv/dev/sqlalchemy-asyncio--gte-2.1.1
 75f3788a312ef593f5642466faa380154ce95e09 upstream/dependabot/uv/dev/sqlalchemy-asyncio--gte-2.1.2
 64676845b80564146f4df3d13a1641a08fd48705 upstream/dependabot/uv/dev/sqlalchemy-asyncio--gte-2.1.8
+c8bfc9e1e949a6612233872023e550f37d22d0ab upstream/dependabot/uv/dev/sqlalchemy-asyncio--gte-2.1.9
 3de496c0129d72440d9d59b0756e119b3b649629 upstream/dependabot/uv/dev/sse-starlette-3.6.0
 b3059a947d8a7d459dace44a0d5511475a91e84c upstream/dependabot/uv/dev/sse-starlette-3.7.0
 a08f3306e23fad7c68f4b007526af7fed6ebc214 upstream/dependabot/uv/dev/typer-0.28.0
@@ -43,6 +50,7 @@ f936134cb19783a0871243d4904c088722b9ec26 upstream/deprecated-apis
 a2fb3139b9bd038cbbb6f613d8c40c1f96fb8361 upstream/dev
 a37160de3b3d4a9fb02cbc3080aee3e13966cae9 upstream/dev
 ae8681539d7482b0aa20452ef4062087fcf095db upstream/dev
+b92a0780c98941de7227fc8d0303b5065d9f2546 upstream/dev
 bb87d76a2772cc085de4602bc1b33e5370196fd6 upstream/dev
 d4d2fd4238469f34d6d730544f15d7ab96907d4a upstream/dev
 d94e157791ac1d098a48172e50a3689caaf2f46f upstream/dev
@@ -76,6 +84,7 @@ e85cb1bf1c7a5adb72767ba3be98e9182e83c35f upstream/fix/telegram-notify-no-preview
 f8f4e0f7ddcc948de040f2c7ec24d58212e87814 upstream/fix/telegram-notify-no-previews
 eb73275ca80adc83be3ff44947de18472115fe82 upstream/fix/xray-wg-allocation-view
 29bc68f7e0cbdffdf88ea4c1561439ff99af63b9 upstream/free-threaded
+0c128ebb01dffee3bf6c55fc9a8450dfcb5a9515 upstream/host-deprecation
 7b08b03960a12894b522565eed78b108402c4e83 upstream/hosts-group
 2b75db15cb0019a00252c59f9d1c34e6082a121f upstream/main
 b56ffe369f542152c52c69733205baeaf3f6e4cd upstream/main
