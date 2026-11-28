@@ -24,6 +24,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload, load_only, selectinload, with_expression
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.sql.functions import coalesce
@@ -2330,8 +2331,8 @@ async def update_users_status(db: AsyncSession, users: list[User], status: UserS
     # These users were eager-loaded by the scheduled status queries. Keep their
     # relationships intact instead of refreshing every user after the bulk update.
     for user in users:
-        user.status = status
-        user.last_status_change = changed_at
+        set_committed_value(user, "status", status)
+        set_committed_value(user, "last_status_change", changed_at)
     _restore_reseted_usage(users, reseted_usage)
     return users
 
