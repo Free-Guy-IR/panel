@@ -28,6 +28,7 @@ from app.fork.crud.bulk_result_bounds import (
 )
 from app.fork.crud.group_scope import user_in_allowed_groups
 from app.fork.crud.user_locks import USER_LOCK_BATCH_SIZE, on_primary_key
+from app.fork.jobs.usage_limits import start_held_plans
 from app.fork.proxy_secrets.locks import holds_row_locks, mark_nowait_refusal, read_committed_rows
 from app.models.group import BulkGroup
 from app.models.user import BulkUser, BulkUserFilter, BulkUsersProxy
@@ -169,6 +170,16 @@ async def activate_all_disabled_users(
         filters.append(User.admin_id == admin.id)
     if allowed_group_ids is not None:
         filters.append(user_in_allowed_groups(User.id, allowed_group_ids))
+
+    never_started_over_limit = (
+        *filters,
+        User.is_limited,
+        User.expire.is_(None),
+        User.on_hold_expire_duration.isnot(None),
+    )
+    held = select(User.id, User.on_hold_expire_duration).where(*never_started_over_limit).order_by(User.id)
+    for statement in locked_targets(held, user_ids):
+        await start_held_plans(db, await read_committed_rows(db, statement), still_matching=never_started_over_limit)
 
     status_type = User.__table__.c.status.type
     back_on_hold = and_(~User.is_limited, User.expire.is_(None), User.on_hold_expire_duration.isnot(None))

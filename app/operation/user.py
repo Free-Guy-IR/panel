@@ -76,6 +76,7 @@ from app.fork.crud.user_locks import (
     refresh_user_state_for_update,
     refresh_users_state_for_update,
 )
+from app.fork.jobs.usage_limits import plan_never_started, start_on_hold_plans
 from app.fork.operation.base_extras import restrict_users_query_by_groups
 from app.fork.operation.node_push_decision import locked_node_state, node_state_changed
 from app.fork.operation.row_lock_retry import retry_on_row_lock_conflict
@@ -993,6 +994,9 @@ class UserOperation(UserExtrasMixin, BaseOperation):
             await refresh_user_state_for_update(db, db_user, MODIFY_STATUS_KEYS)
             old_status = db_user.status
             new_status = UserStatus.disabled if toggle.disabled else _resolve_enabled_user_status(db_user)
+            if new_status == UserStatus.limited and plan_never_started(db_user):
+                db_user.status = UserStatus.on_hold
+                await start_on_hold_plans(db, [db_user])
 
             changed = db_user.status != new_status
             if changed:
@@ -1368,6 +1372,9 @@ class UserOperation(UserExtrasMixin, BaseOperation):
                 if db_user.id is None:
                     continue
                 original_statuses[db_user.id] = db_user.status
+                if new_status == UserStatus.limited and plan_never_started(db_user):
+                    db_user.status = UserStatus.on_hold
+                    await start_on_hold_plans(db, [db_user])
                 if new_status == UserStatus.on_hold:
                     # Back on hold: like an edit, it makes earlier traffic not count as coming online.
                     db_user.edit_at = changed_at
