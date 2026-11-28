@@ -1424,6 +1424,7 @@ async def modify_user(
             else:
                 db_user.status = UserStatus.expired
 
+    limit_once_the_plan_starts = False
     if modify.data_limit is not None:
         db_user.data_limit = modify.data_limit or None
         if db_user.status not in [UserStatus.expired, UserStatus.disabled]:
@@ -1432,6 +1433,8 @@ async def modify_user(
                     db_user.status = UserStatus.active
 
                 remove_usage_reminder = True
+            elif db_user.status == UserStatus.on_hold:
+                limit_once_the_plan_starts = True
             else:
                 db_user.status = UserStatus.limited
 
@@ -1448,6 +1451,12 @@ async def modify_user(
 
     if modify.on_hold_expire_duration is not None:
         db_user.on_hold_expire_duration = modify.on_hold_expire_duration
+
+    if limit_once_the_plan_starts:
+        from app.fork.jobs.usage_limits import start_on_hold_plans
+
+        await start_on_hold_plans(db, [db_user])
+        db_user.status = UserStatus.limited
 
     if modify.hwid_limit is not None:
         db_user.hwid_limit = modify.hwid_limit
