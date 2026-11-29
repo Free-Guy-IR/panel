@@ -1508,20 +1508,10 @@ async def _reset_users_traffic_and_log(
     adding to `used_traffic` meanwhile, and logging a stale value then writing 0 drops that traffic from both the
     new period and the lifetime total. The rows are locked first (PostgreSQL/MySQL); on SQLite the INSERT is the
     first write, so it takes the write lock before it reads them."""
-    from app.fork.jobs.usage_limits import start_held_plans
-    from app.fork.proxy_secrets.locks import read_committed_rows
-
     if not user_ids:
         return
     selected = _explicit_ids(User.id, user_ids)
     await db.execute(select(User.id).where(selected).order_by(User.id).with_for_update())
-    never_started_limited = (
-        User.status == UserStatus.limited,
-        User.expire.is_(None),
-        User.on_hold_expire_duration.isnot(None),
-    )
-    held = select(User.id, User.on_hold_expire_duration).where(selected, *never_started_limited).order_by(User.id)
-    await start_held_plans(db, await read_committed_rows(db, held), still_matching=never_started_limited)
 
     reset_at = bindparam("reset_at", datetime.now(UTC), type_=UserUsageResetLogs.reset_at.type)
     await db.execute(
@@ -1584,7 +1574,10 @@ async def reset_user_data_usage(
     Returns:
         User: The updated user object.
     """
+    from app.fork.jobs.usage_limits import start_limited_holds
+
     await bump_usage_epoch(db, [db_user.id])
+    await start_limited_holds(db, [db_user.id])
     await _reset_users_traffic_and_log(db, [db_user.id], clean_chart_data=clean_chart_data)
 
     if commit:
@@ -1612,8 +1605,11 @@ async def bulk_reset_user_data_usage(
     Returns:
         list[User]: The updated list of user objects.
     """
+    from app.fork.jobs.usage_limits import start_limited_holds
+
     await bump_usage_epoch(db, [db_user.id for db_user in users])
     user_ids = [db_user.id for db_user in users]
+    await start_limited_holds(db, user_ids)
     await _reset_users_traffic_and_log(db, user_ids, clean_chart_data=clean_chart_data)
     if commit:
         await db.commit()

@@ -1,4 +1,4 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import bindparam, select, update
@@ -6,9 +6,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from app.db import GetDB
-from app.db.crud.user import _review_user_select_stmt, _safe_on_hold_expire_duration
+from app.db.crud.user import _explicit_ids, _review_user_select_stmt, _safe_on_hold_expire_duration
 from app.db.models import User, UserStatus
 from app.fork.crud.user_locks import on_primary_key
+from app.fork.proxy_secrets.locks import read_committed_rows
 
 USER_LIMIT_BATCH_SIZE = 500
 LIMITABLE_STATUSES = (UserStatus.active, UserStatus.on_hold)
@@ -36,6 +37,22 @@ async def start_held_plans(
             params,
         )
     return params
+
+
+async def start_limited_holds(db: AsyncSession, user_ids: Sequence[int]) -> None:
+    if not user_ids:
+        return
+    never_started_limited = (
+        User.status == UserStatus.limited,
+        User.expire.is_(None),
+        User.on_hold_expire_duration.isnot(None),
+    )
+    held = (
+        select(User.id, User.on_hold_expire_duration)
+        .where(_explicit_ids(User.id, user_ids), *never_started_limited)
+        .order_by(User.id)
+    )
+    await start_held_plans(db, await read_committed_rows(db, held), still_matching=never_started_limited)
 
 
 async def start_on_hold_plans(db: AsyncSession, users: Iterable[User]) -> None:
