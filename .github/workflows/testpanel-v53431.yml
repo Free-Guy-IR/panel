@@ -496,7 +496,9 @@ jobs:
 
 
           def curl(sport, url, timeout=60, rate=None, out=None):
-              cmd = ["curl", "-s", "-o", out or "/dev/null", "-m", str(timeout), "-w", "%{http_code} %{size_download} %{time_total}", "--socks5-hostname", "127.0.0.1:%d" % sport]
+              host = urllib.parse.urlparse(url).hostname or ""
+              mode = "--socks5" if re.match(r"^\d+\.\d+\.\d+\.\d+$", host) else "--socks5-hostname"
+              cmd = ["curl", "-s", "-o", out or "/dev/null", "-m", str(timeout), "-w", "%{http_code} %{size_download} %{time_total}", mode, "127.0.0.1:%d" % sport]
               if rate:
                   cmd += ["--limit-rate", rate]
               cmd.append(url)
@@ -633,15 +635,47 @@ jobs:
                       log("inbounduser", x, tag, "rc", rc, mask(err)[-200:])
                       return None
                   emails = re.findall(r'"email"\s*:\s*"([^"]+)"', out)
-                  sets[kind] = {e.split(".", 1)[1] if "." in e else e for e in emails}
+                  sets[kind] = {e.split(".", 1)[0] for e in emails}
               return sets
 
 
           def expected_on_nodes():
-              rc, rows, err = mysql("SELECT username FROM users WHERE status IN ('active','on_hold')")
+              rc, rows, err = mysql("SELECT id FROM users WHERE status IN ('active','on_hold')")
               if rc != 0:
                   return None
               return {r[0] for r in rows}
+
+
+          def names_of(ids):
+              ids = [i for i in ids if i.isdigit()][:5]
+              if not ids:
+                  return {}
+              rc, rows, err = mysql("SELECT id, username, status FROM users WHERE id IN (%s)" % ",".join(ids))
+              return {r[0]: "%s/%s" % (r[1], r[2]) for r in rows}
+
+
+          def user_ids(names):
+              out = {}
+              names = list(names)
+              for i in range(0, len(names), 400):
+                  part = names[i:i + 400]
+                  rc, rows, err = mysql("SELECT id, username FROM users WHERE username IN (%s)" % ",".join("'%s'" % n for n in part))
+                  out.update({r[1]: r[0] for r in rows})
+              return out
+
+
+          def wait_on_nodes(names, nodes=("a", "b"), limit=90):
+              want = set(user_ids(names).values())
+              t0 = time.monotonic()
+              pending = set(nodes)
+              while pending and time.monotonic() - t0 < limit:
+                  for x in sorted(pending):
+                      got = node_users(x)
+                      if got and all(want <= s for s in got.values()):
+                          pending.discard(x)
+                  if pending:
+                      time.sleep(0.5)
+              return round(time.monotonic() - t0, 2), sorted(pending)
 
 
           def compare_node(x, expected=None):
@@ -652,7 +686,7 @@ jobs:
               res = {"ok": True, "expected": len(exp)}
               for kind, s in got.items():
                   missing, extra = exp - s, s - exp
-                  res[kind] = {"count": len(s), "missing": len(missing), "extra": len(extra), "missing_sample": sorted(missing)[:3], "extra_sample": sorted(extra)[:3]}
+                  res[kind] = {"count": len(s), "missing": len(missing), "extra": len(extra), "missing_sample": names_of(sorted(missing)), "extra_sample": names_of(sorted(extra))}
                   if missing or extra:
                       res["ok"] = False
               return res
@@ -668,6 +702,29 @@ jobs:
                   time.sleep(3)
               res["seconds"] = round(time.monotonic() - t0, 1)
               return res
+
+
+          def diag_client(name):
+              rc, out, err = run(["docker", "logs", "--tail", "12", "tp-cl-" + name], timeout=30)
+              log("client", name, "log tail:", mask(out + err)[-1200:])
+
+
+          class Watch(threading.Thread):
+              def __init__(self, nid, every=1.0):
+                  super().__init__(daemon=True)
+                  self.nid = nid
+                  self.every = every
+                  self.halt = threading.Event()
+                  self.t0 = time.time()
+                  self.timeline = []
+
+              def run(self):
+                  while not self.halt.is_set():
+                      c, o, _ = api("GET", "/api/node/%d" % self.nid, timeout=20)
+                      stt = (o or {}).get("status") if c == 200 else "http%s" % c
+                      if not self.timeline or self.timeline[-1][1] != stt:
+                          self.timeline.append([round(time.time() - self.t0, 1), stt])
+                      self.halt.wait(self.every)
 
 
           class Sampler(threading.Thread):
@@ -768,7 +825,7 @@ jobs:
               return st.get("blob", BLOB) + "/" + name
 
 
-          def core_conf(pvk, sid):
+          def core_conf(pvk, sid, allow_ip):
               return {
                   "log": {"loglevel": "warning"},
                   "inbounds": [
@@ -796,6 +853,7 @@ jobs:
                       },
                   ],
                   "outbounds": [{"protocol": "freedom", "tag": "DIRECT"}, {"protocol": "blackhole", "tag": "BLOCK"}],
+                  "routing": {"rules": [{"type": "field", "ip": [allow_ip + "/32"], "outboundTag": "DIRECT"}]},
               }
 
 
@@ -966,7 +1024,7 @@ jobs:
                       raise RuntimeError("node %s start rc=%s %s" % (x, rc, mask(e)[-300:]))
                   with open(os.path.join(d, "certs", "ssl_cert.pem")) as f:
                       certs[x] = f.read().strip()
-              c, o, _ = api("POST", "/api/core", {"name": "tp-core", "config": core_conf(sget("reality_pvk"), sid), "exclude_inbound_tags": [], "fallbacks_inbound_tags": []})
+              c, o, _ = api("POST", "/api/core", {"name": "tp-core", "config": core_conf(sget("reality_pvk"), sid, urllib.parse.urlparse(blob()).hostname), "exclude_inbound_tags": [], "fallbacks_inbound_tags": []})
               if c != 201:
                   raise RuntimeError("core http %s %s" % (c, detail(o)))
               st = load()
@@ -1003,11 +1061,14 @@ jobs:
               status = nodes_wait_all(180)
               record("base.nodes", all(v["connected"] for v in status.values()), nodes=status, core=st["core"], hosts=len(hosts), group=st["group"])
               c, o = ucreate("tp-self", status="active", data_limit=0)
+              prop = wait_on_nodes(["tp-self"], ("a", "b"))
               specs = [("a", "xhttp"), ("a", "reality"), ("b", "xhttp"), ("b", "reality")]
               ports = user_client("tp-self", specs)
               probes = {}
               for (x, k), sp in zip(specs, ports):
                   probes["%s-%s" % (x, k)] = {"local": works(sp, 10), "cloudflare": curl(sp, CF_URL % 1000, 20)[0]}
+              if not all(v["local"] for v in probes.values()):
+                  diag_client("tp-self")
               if not any(v["local"] for v in probes.values()) and all(v["cloudflare"] == "200" for v in probes.values()):
                   st = load()
                   st["blob_mode"] = "cloudflare"
@@ -1018,7 +1079,7 @@ jobs:
               client_down("tp-self")
               xapi = {x: xray_api_port(x) for x in NODES}
               listing = {x: compare_node(x) for x in NODES}
-              record("base.traffic", all(v["local"] or v.get("fallback") for v in probes.values()) and all(xapi.values()), probes=probes, mode=load().get("blob_mode", "local"), xray_api_ports=xapi, node_lists=listing)
+              record("base.traffic", all(v["local"] or v.get("fallback") for v in probes.values()) and all(xapi.values()) and all(r.get("ok") for r in listing.values()), probes=probes, mode=load().get("blob_mode", "local"), push_to_nodes_seconds=prop, xray_api_ports=xapi, node_lists=listing)
               return 0 if all(v["connected"] for v in status.values()) else 1
 
 
@@ -1029,8 +1090,11 @@ jobs:
               for n in names:
                   c, o = ucreate(n, status="active", data_limit=100 * MB)
                   ids[n] = vless_id(o)
+              prop = wait_on_nodes(names, ("a",))
               ports = multi_client("leg", [(n, ("a", "xhttp")) for n in names], ids)
               dl = dict(zip(names, parallel(lambda n: curl(ports[n], burl("b3m"), 90), names, 8)))
+              if any(dl[n][0] != "200" for n in names):
+                  diag_client("leg")
               client_down("leg")
               cur, waited = wait_usage(names, {n: 0 for n in names}, {n: max(dl[n][1], 1) for n in names})
               rows = {}
@@ -1042,7 +1106,7 @@ jobs:
               st["legacy"] = names
               save(st)
               ok = all(r["status"] == "limited" and r["expire"] is None and r["ohd"] == DAY for r in rows.values())
-              record("legacy.rows", ok, image="control", downloads={n: list(dl[n][:2]) for n in names}, billed=cur, waited=waited, rows=rows)
+              record("legacy.rows", ok, image="control", push_to_nodes_seconds=prop, downloads={n: list(dl[n][:2]) for n in names}, billed=cur, waited=waited, rows=rows)
 
 
           @guard
@@ -1050,6 +1114,7 @@ jobs:
               st = load()
               tgt = target_image()
               ucreate("tp-swap", status="active", data_limit=0)
+              prop = wait_on_nodes(["tp-swap"], ("b",))
               ports = user_client("tp-swap", [("b", "reality")])
               base = int(uget("tp-swap")[1].get("used_traffic") or 0)
               g = Grow(ports[0], burl("b60m"), "1500k", 150, os.path.join(W, "swap.bin"))
@@ -1076,7 +1141,9 @@ jobs:
               cur, waited = wait_usage(["tp-swap"], {"tp-swap": base}, {"tp-swap": max(size, 1)})
               delta = cur.get("tp-swap", 0) - base
               ok, lo, hi = bounds(delta, size)
-              record("bill.swap", ok and size > 0, node="b", protocol="reality", curl=list(res), bytes_before_stop=size_at_stop, delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited)
+              if res[0] != "200":
+                  diag_client("tp-swap")
+              record("bill.swap", ok and size > 0, node="b", protocol="reality", push_to_nodes_seconds=prop, curl=list(res), bytes_before_stop=size_at_stop, delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited)
 
 
           @guard
@@ -1087,6 +1154,7 @@ jobs:
               for i, (n, (x, k)) in enumerate(specs):
                   ucreate(n, status="active", data_limit=0)
                   entries.append((ports[i], proxy_outbound(sub_configs(n), NODES[x][k])))
+              prop = wait_on_nodes([n for n, _ in specs], ("a", "b"))
               client_up("bill", client_conf(entries), ports)
               pmap = {n: ports[i] for i, (n, _) in enumerate(specs)}
               names = [n for n, _ in specs]
@@ -1101,6 +1169,8 @@ jobs:
 
               t0 = time.time()
               res = dict(zip(names, parallel(dl, names, 4)))
+              if any(res[n][0][0] != "200" for n in names):
+                  diag_client("bill")
               client_down("bill")
               cur, waited = wait_usage(names, base, {n: max(res[n][0][1], 1) for n in names})
               start = urllib.parse.quote(iso(t0 - 300))
@@ -1109,8 +1179,9 @@ jobs:
                   delta = cur.get(n, 0) - base[n]
                   ok, lo, hi = bounds(delta, size)
                   c, u, _ = api("GET", "/api/user/%s/usage?group_by_node=true&period=hour&start=%s" % (n, start))
-                  record("bill.%s.%s" % (x, k), ok and size > 0, user=n, node=x, protocol=k, source=res[n][1], http=res[n][0][0], downloaded=size, seconds=res[n][0][2], delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, usage_http=c, usage_by_node=mask(json.dumps(u))[:400])
+                  record("bill.%s.%s" % (x, k), ok and size > 0, user=n, node=x, protocol=k, push_to_nodes_seconds=prop, source=res[n][1], http=res[n][0][0], downloaded=size, seconds=res[n][0][2], delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, usage_http=c, usage_by_node=mask(json.dumps(u))[:400])
               ucreate("tp-rst", status="active", data_limit=0)
+              wait_on_nodes(["tp-rst"], ("a",))
               ports = user_client("tp-rst", [("a", "xhttp")])
               base = int(uget("tp-rst")[1].get("used_traffic") or 0)
               g = Grow(ports[0], burl("b60m"), "1500k", 150, os.path.join(W, "rst.bin"))
@@ -1173,9 +1244,13 @@ jobs:
               log("created", json.dumps(created))
               ids = {n: vless_id(o) for n, o in users.items()}
               plan = [("tp-ohf", ("a", "xhttp"), "b1m"), ("tp-oht", ("b", "xhttp"), "b5m"), ("tp-np", ("b", "reality"), "b3m"), ("tp-rf4", ("a", "reality"), "b3m"), ("tp-enp", ("a", "reality"), "b3m"), ("tp-end", ("b", "xhttp"), "b3m"), ("tp-enb", ("a", "xhttp"), "b3m")]
+              prop = wait_on_nodes([p[0] for p in plan], ("a", "b"))
+              log("pushed to nodes", prop)
               ports = multi_client("oh", [(n, spec) for n, spec, _ in plan], ids)
               t_traffic = time.time()
               dl = dict(zip([p[0] for p in plan], parallel(lambda p: curl(ports[p[0]], burl(p[2]), 90), plan, 8)))
+              if any(v[0] != "200" for v in dl.values()):
+                  diag_client("oh")
               log("downloads", json.dumps({n: list(v[:3]) for n, v in dl.items()}))
               client_down("oh")
               done = {}
@@ -1279,6 +1354,7 @@ jobs:
               for x in ("a", "b"):
                   n = "tp-cut-" + x
                   ucreate(n, status="active", data_limit=0)
+                  wait_on_nodes([n], (x,))
                   ports = user_client(n, [(x, "xhttp"), (x, "reality")])
                   before, bconf = measure(ports, want_fail=False, limit=20)
                   c, _, _ = api("PUT", "/api/user/%s/disabled" % n, {"disabled": True})
@@ -1299,6 +1375,7 @@ jobs:
                   client_down(n)
                   m = "tp-cutl-" + x
                   ucreate(m, status="active", data_limit=0)
+                  wait_on_nodes([m], (x,))
                   p2 = user_client(m, [(x, "reality")])
                   g = Grow(p2[0], burl("b60m"), "800k", 120, os.path.join(W, "cutl-%s.bin" % x))
                   g.start()
@@ -1311,6 +1388,7 @@ jobs:
                   client_down(m)
                   q = "tp-cutt-" + x
                   ucreate(q, status="active", data_limit=6 * MB)
+                  wait_on_nodes([q], (x,))
                   p3 = user_client(q, [(x, "xhttp")])
                   g = Grow(p3[0], burl("b60m"), "1000k", 150, os.path.join(W, "cutt-%s.bin" % x))
                   g.start()
@@ -1333,6 +1411,7 @@ jobs:
                   c, o = ucreate(n, status="active", data_limit=0)
                   ids[n] = vless_id(o)
               specs = [("a", "xhttp"), ("a", "reality"), ("b", "xhttp"), ("b", "reality")]
+              wait_on_nodes(bg, ("a", "b"))
               ports = multi_client("bg", [(n, specs[i % 4]) for i, n in enumerate(bg)], ids)
               base = {n: int(uget(n)[1].get("used_traffic") or 0) for n in bg}
               halt = threading.Event()
@@ -1418,6 +1497,7 @@ jobs:
                   api("DELETE", "/api/user/" + name)
                   return seen
               c, o = ucreate(name, status="active", data_limit=0)
+              wait_on_nodes([name], ("a",))
               ports = multi_client("f3p", [(name, ("a", "xhttp"))], {name: vless_id(o)})
               curl(ports[name], burl("b1m"), 30)
               client_down("f3p")
@@ -1438,7 +1518,7 @@ jobs:
               return seen + 30 * k
 
 
-          def barrage(plan, act, workers=64):
+          def barrage(plan, act, workers=40):
               plan = sorted(plan, key=lambda p: p[0])
               return parallel(act, plan, workers)
 
@@ -1508,6 +1588,7 @@ jobs:
               res = parallel(lambda nm: ucreate(nm, status="active", data_limit=MB), names, 24)
               ids = {nm: vless_id(o) for nm, (c, o) in zip(names, res)}
               cname = "fl%d" % r
+              prop = wait_on_nodes(names, ("a",))
               ports = multi_client(cname, [(nm, ("a", "xhttp")) for nm in names], ids)
               w = (slot - 22) - time.time()
               late = w < 0
@@ -1544,6 +1625,7 @@ jobs:
                   "phase_seen": iso(seen),
                   "users": n,
                   "late_traffic": late,
+                  "push_to_node_seconds": prop,
                   "downloaded_ok": sum(1 for s in sizes if s == 2 * MB),
                   "create_http": dict(Counter(c for c, _ in res)),
                   "put_http": dict(Counter(c for _, c, _ in out)),
@@ -1579,6 +1661,8 @@ jobs:
               t_start = time.time()
               s = Sampler(0.5)
               s.start()
+              wb = Watch(nb, 1.0)
+              wb.start()
               if mode == "pause":
                   rc, out, err = run(["docker", "pause", "tp-node-b"])
               else:
@@ -1605,13 +1689,9 @@ jobs:
                       break
                   time.sleep(3)
               a_sync["seconds"] = round(time.monotonic() - t_a, 1)
-              timeline = []
-              while time.time() - t_start < 70:
-                  c, o, _ = api("GET", "/api/node/%d" % nb)
-                  stt = (o or {}).get("status")
-                  if not timeline or timeline[-1][1] != stt:
-                      timeline.append([round(time.time() - t_start, 1), stt])
-                  time.sleep(2)
+              w = t_start + 75 - time.time()
+              if w > 0:
+                  time.sleep(w)
               t_fix = time.time()
               if mode == "pause":
                   run(["docker", "unpause", "tp-node-b"])
@@ -1622,9 +1702,11 @@ jobs:
               lat = s.summary()
               ok_b, t_b, ob = node_wait(nb, 240)
               conv = wait_converge("b", 240)
+              wb.halt.set()
+              wb.join(30)
               record("slow.%s.api" % mode, lat["p95"] is not None and lat["p95"] < 2.0 and (lat["max"] or 0) < 10 and set(lat["codes"]) == {"200"}, **lat)
               record("slow.%s.node_a" % mode, conf == 3 and bool(a_sync.get("ok")), probe_works_after=node_a_seconds, first_success=at, confirm=conf, node_a_list=a_sync, create_http=dict(Counter(created)), delete_http=dict(Counter(deleted)))
-              record("slow.%s.converge" % mode, ok_b and bool(conv.get("ok")), node_b_status_timeline=timeline, degraded_seconds=round(t_fix - t_start, 1), node_b_connected_after_fix=t_b, convergence=conv)
+              record("slow.%s.converge" % mode, ok_b and bool(conv.get("ok")), node_b_status_timeline=wb.timeline, degraded_seconds=round(t_fix - t_start, 1), node_b_connected_after_fix=t_b, convergence=conv)
 
 
           @guard
@@ -1673,6 +1755,13 @@ jobs:
                       time.sleep(1)
                   text = panel_log_since(t0 - 1)
                   hits = [line for line in text.splitlines() if re.search(r"(?i)(sync|stream|timeout|timed out|deadline|cancel|failed)", line) and re.search(r"(?i)node", line)]
+                  first_fail = None
+                  for line in hits:
+                      m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3}) - Node-manager - \[tp-node-b\] Chunked gRPC sync failed", line)
+                      if m:
+                          ts = dtm.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=dtm.UTC).timestamp() + int(m.group(2)) / 1000.0
+                          first_fail = round(ts - t_kill, 1)
+                          break
                   netem("tp-node-b", "")
                   t_fix = time.time()
                   s.halt.set()
@@ -1688,6 +1777,7 @@ jobs:
                       "netem_rc": k[0],
                       "node_b_timeline": timeline,
                       "first_non_connected_s": first_change,
+                      "first_chunked_sync_failure_s": first_fail,
                       "panel_node_lines": len(hits),
                       "panel_node_sample": [mask(line)[:220] for line in hits[:6]],
                       "api_during": s.summary(),
