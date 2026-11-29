@@ -1134,46 +1134,111 @@ jobs:
           SPECS4 = [("a", "xhttp"), ("a", "reality"), ("b", "xhttp"), ("b", "reality")]
 
 
+          class Prober(threading.Thread):
+              def __init__(self, port):
+                  super().__init__(daemon=True)
+                  self.port = port
+                  self.halt = threading.Event()
+                  self.events = []
+
+              def run(self):
+                  while not self.halt.is_set():
+                      t = time.time()
+                      self.events.append((t, works(self.port, t=1.5)))
+                      self.halt.wait(0.2)
+
+
+          def outage(events, t0):
+              after = [(t, ok) for t, ok in events if t >= t0 - 1]
+              first_fail = next((t for t, ok in after if not ok), None)
+              if first_fail is None:
+                  return {"probes": len(events), "first_fail_s": None, "back_s": None, "outage_s": 0.0}
+              last_ok = max((t for t, ok in events if ok and t < first_fail), default=None)
+              back = next((t for t, ok in events if ok and t > first_fail), None)
+              return {
+                  "probes": len(events),
+                  "last_ok_s": round(last_ok - t0, 2) if last_ok else None,
+                  "first_fail_s": round(first_fail - t0, 2),
+                  "back_s": round(back - t0, 2) if back else None,
+                  "outage_s": round(back - first_fail, 2) if back else None,
+              }
+
+
+          STOP_EVENTS = re.compile(r"Stopping nodes' cores|All nodes' cores have been stopped|Drained \d+ raw bytes from node \d+|Leaving nodes' cores running")
+
+
+          def panel_timeline(text, t0):
+              events = []
+              drained = {}
+              for line in ANSI.sub("", text).splitlines():
+                  m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3}) - \S+ - (.*)$", line)
+                  if not m or not STOP_EVENTS.search(m.group(3)):
+                      continue
+                  ts = dtm.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=dtm.UTC).timestamp() + int(m.group(2)) / 1000.0
+                  if ts < t0 - 5:
+                      continue
+                  events.append([round(ts - t0, 3), m.group(3)[:110]])
+                  d = re.search(r"Drained (\d+) raw bytes from node (\d+)", m.group(3))
+                  if d:
+                      drained[d.group(2)] = int(d.group(1))
+              return events, drained
+
+
           def live_users(prefix):
               names = ["%s-%s-%s" % (prefix, x, k[0]) for x, k in SPECS4]
+              probes = ["%s-p-%s-%s" % (prefix, x, k[0]) for x, k in SPECS4]
               ports = alloc(len(names))
-              entries = []
-              for i, (n, (x, k)) in enumerate(zip(names, SPECS4)):
+              pports = alloc(len(probes))
+              entries, pentries = [], []
+              for i, (n, pn, (x, k)) in enumerate(zip(names, probes, SPECS4)):
                   ucreate(n, status="active", data_limit=0)
+                  ucreate(pn, status="active", data_limit=0)
                   entries.append((ports[i], proxy_outbound(sub_configs(n), NODES[x][k])))
-              prop = wait_on_nodes(names, ("a", "b"))
+                  pentries.append((pports[i], proxy_outbound(sub_configs(pn), NODES[x][k])))
+              prop = wait_on_nodes(names + probes, ("a", "b"))
               client_up(prefix, client_conf(entries), ports)
+              client_up(prefix + "-p", client_conf(pentries), pports)
               base = {n: int(uget(n)[1].get("used_traffic") or 0) for n in names}
               grows = {n: Grow(ports[i], burl("b60m"), "1500k", 150, os.path.join(W, "%s.bin" % n)) for i, n in enumerate(names)}
+              probers = {n: Prober(pports[i]) for i, n in enumerate(names)}
               for g in grows.values():
                   g.start()
-              return names, base, grows, prop
+              for p in probers.values():
+                  p.start()
+              return names, base, grows, probers, prop
 
 
-          def live_finish(prefix, check, names, base, grows, before, extra):
+          def live_finish(prefix, check, names, base, grows, probers, before, t0, extra):
               for g in grows.values():
                   g.join(200)
+              for p in probers.values():
+                  p.halt.set()
+                  p.join(10)
               client_down(prefix)
+              client_down(prefix + "-p")
               res = {n: grows[n].result or ("000", grows[n].size(), 0.0, -1) for n in names}
               cur, waited = wait_usage(names, base, {n: max(res[n][1], 1) for n in names})
               for n, (x, k) in zip(names, SPECS4):
                   size = res[n][1]
                   delta = cur.get(n, 0) - base[n]
                   ok, lo, hi = bounds(delta, size)
-                  record("%s.%s.%s" % (check, x, k), ok and size > 0, user=n, node=x, protocol=k, curl=list(res[n]), bytes_before=before.get(n), delta=delta, diff=delta - size, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, **extra)
+                  record("%s.%s.%s" % (check, x, k), ok and size > 0, user=n, node=x, node_image=NODES[x]["image"], protocol=k, curl=list(res[n]), bytes_before=before.get(n), delta=delta, diff=delta - size, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, outage=outage(probers[n].events, t0), **extra)
 
 
           @guard
           def cmd_swap():
               st = load()
               tgt = target_image()
-              names, base, grows, prop = live_users("tp-swap")
+              names, base, grows, probers, prop = live_users("tp-swap")
               time.sleep(12)
               before = {n: g.size() for n, g in grows.items()}
               save_panel_log("panel-phase1-control")
               t_stop = time.time()
               rc, _, err = run(["docker", "stop", "-t", "30", "tp-panel"], timeout=90)
               stop_s = round(time.time() - t_stop, 1)
+              old_log = save_panel_log("panel-phase1-control")
+              with open(old_log, errors="replace") as fh:
+                  events, drained = panel_timeline(fh.read(), t_stop)
               run(["docker", "rm", "tp-panel"])
               code, up = panel_up(tgt)
               downtime = round(time.time() - t_stop, 1)
@@ -1185,8 +1250,8 @@ jobs:
               record("swap.nodes", all(v["connected"] for v in nodes.values()) and code == 401 and lc == 200, nodes=nodes, stop_seconds=stop_s, downtime=downtime, http_after=code, login=lc)
               for g in grows.values():
                   g.join(200)
-              record("swap.node_calls", None, **node_calls_since(t_stop - 2))
-              live_finish("tp-swap", "bill.swap", names, base, grows, before, {"downtime": downtime, "push_to_nodes_seconds": prop})
+              record("swap.timeline", None, panel=events, drained_bytes=drained, node_calls=node_calls_since(t_stop - 2), stop_seconds=stop_s, downtime=downtime)
+              live_finish("tp-swap", "bill.swap", names, base, grows, probers, before, t_stop, {"downtime": downtime, "push_to_nodes_seconds": prop})
 
 
           @guard
@@ -1223,19 +1288,22 @@ jobs:
                   ok, lo, hi = bounds(delta, size)
                   c, u, _ = api("GET", "/api/user/%s/usage?group_by_node=true&period=hour&start=%s" % (n, start))
                   record("bill.%s.%s" % (x, k), ok and size > 0, user=n, node=x, protocol=k, push_to_nodes_seconds=prop, source=res[n][1], http=res[n][0][0], downloaded=size, seconds=res[n][0][2], delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, usage_http=c, usage_by_node=mask(json.dumps(u))[:400])
-              names, base, grows, prop = live_users("tp-rst")
-              time.sleep(12)
-              before = {n: g.size() for n, g in grows.items()}
-              t_r = time.time()
-              rc, _, err = run(["docker", "restart", "-t", "30", "tp-panel"], timeout=120)
-              code, up = wait_401()
-              downtime = round(time.time() - t_r, 1)
-              lc, _ = login("owner", "tpowner")
-              nodes = nodes_wait_all(180)
-              for g in grows.values():
-                  g.join(200)
-              record("restart.node_calls", None, **node_calls_since(t_r - 2))
-              live_finish("tp-rst", "bill.restart", names, base, grows, before, {"downtime": downtime, "restart_rc": rc, "http_after": code, "nodes": nodes})
+              for rep in (1, 2, 3):
+                  prefix = "tp-rst%d" % rep
+                  names, base, grows, probers, prop = live_users(prefix)
+                  time.sleep(12)
+                  before = {n: g.size() for n, g in grows.items()}
+                  t_r = time.time()
+                  rc, _, err = run(["docker", "restart", "-t", "30", "tp-panel"], timeout=120)
+                  code, up = wait_401()
+                  downtime = round(time.time() - t_r, 1)
+                  lc, _ = login("owner", "tpowner")
+                  nodes = nodes_wait_all(180)
+                  for g in grows.values():
+                      g.join(200)
+                  events, drained = panel_timeline(panel_log_since(t_r - 2), t_r)
+                  record("restart%d.timeline" % rep, None, panel=events, drained_bytes=drained, node_calls=node_calls_since(t_r - 2), downtime=downtime, restart_rc=rc, http_after=code)
+                  live_finish(prefix, "bill.restart%d" % rep, names, base, grows, probers, before, t_r, {"downtime": downtime, "nodes": nodes})
 
 
           def role_and_reseller():
@@ -1958,7 +2026,8 @@ jobs:
           for _x in ("a", "b"):
               for _k in ("xhttp", "reality"):
                   EXPECT["bill.swap.%s.%s" % (_x, _k)] = ("green", "green")
-                  EXPECT["bill.restart.%s.%s" % (_x, _k)] = ("green", "green")
+                  for _r in (1, 2, 3):
+                      EXPECT["bill.restart%d.%s.%s" % (_r, _x, _k)] = ("green", "green")
           for _cid in ("cl.release.readonly", "base.stack", "base.blob", "base.nodes", "base.traffic", "legacy.rows", "swap.alembic", "swap.nodes", "bill.a.xhttp", "bill.a.reality", "bill.b.xhttp", "bill.b.reality", "f4.setup", "oh.first", "en.put.precondition", "en.disabled.precondition", "en.bulk.precondition", "np.renewed", "free.reset_all.nodes", "cc.usage", "cc.no5xx", "cc.deadlock", "cc.nodes", "endhang.converged", "ui.render", "ui.login", "ui.sweep", "ui.users_usage", "api.no5xx"):
               EXPECT[_cid] = ("green", "green")
           for _x in ("a", "b"):
