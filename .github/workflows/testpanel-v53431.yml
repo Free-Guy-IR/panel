@@ -179,6 +179,13 @@ jobs:
               return out
 
 
+          def mode():
+              try:
+                  return images().get("MODE", "full")
+              except OSError:
+                  return "full"
+
+
           def target_image():
               im = load().get("images") or images()
               return im["CANDIDATE_PANEL"] if LANE == "candidate" else im["CONTROL_PANEL"]
@@ -1474,6 +1481,49 @@ jobs:
               record("cl.release.readonly", res["readonly"]["release_http"] == 403, **res["readonly"])
 
 
+          def set_stop_nodes(flag):
+              c, g, _ = api("GET", "/api/settings/general")
+              g = dict(g or {})
+              g["stop_nodes_on_shutdown"] = flag
+              c2, o, _ = api("PUT", "/api/settings", {"general": g})
+              c3, g2, _ = api("GET", "/api/settings/general")
+              return c, c2, (g2 or {}).get("stop_nodes_on_shutdown"), detail(o)
+
+
+          def restart_measure(prefix, check):
+              names, base, grows, probers, prop = live_users(prefix)
+              time.sleep(12)
+              before = {n: g.size() for n, g in grows.items()}
+              t_r = time.time()
+              rc, _, err = run(["docker", "restart", "-t", "30", "tp-panel"], timeout=120)
+              code, up = wait_401()
+              downtime = round(time.time() - t_r, 1)
+              lc, _ = login("owner", "tpowner")
+              nodes = nodes_wait_all(180)
+              for g in grows.values():
+                  g.join(200)
+              events, drained = panel_timeline(panel_log_since(t_r - 2), t_r)
+              record(check + ".timeline", None, panel=events, drained_bytes=drained, node_calls=node_calls_since(t_r - 2), downtime=downtime, restart_rc=rc, http_after=code)
+              live_finish(prefix, check, names, base, grows, probers, before, t_r, {"downtime": downtime, "nodes": nodes})
+
+
+          @guard
+          def cmd_shutdown():
+              if mode() != "shutdown":
+                  log("shutdown comparison runs only in MODE=shutdown")
+                  return
+              for rep in (1, 2):
+                  restart_measure("tp-sdon%d" % rep, "sd.on%d" % rep)
+              r = set_stop_nodes(False)
+              record("sd.setting_off", r[2] is False, get_http=r[0], put_http=r[1], value_after=r[2], detail=r[3])
+              try:
+                  for rep in (1, 2):
+                      restart_measure("tp-sdoff%d" % rep, "sd.off%d" % rep)
+              finally:
+                  r = set_stop_nodes(True)
+                  record("sd.setting_on", r[2] is True, get_http=r[0], put_http=r[1], value_after=r[2], detail=r[3])
+
+
           @guard
           def cmd_cut():
               for x in ("a", "b"):
@@ -2039,6 +2089,15 @@ jobs:
           for _cid in ("img.deps", "cl.release.update", "f3.nodes", "f3.stale_traffic", "oh.tick.started", "oh.tick.raise", "f4.reseller", "en.put.started", "en.put.raise", "en.disabled.started", "en.disabled.raise", "en.bulk.started", "en.bulk.raise", "free.put", "free.bulk_limit", "free.reset", "free.bulk_reset", "free.reset_all", "f3.expire", "f3.limit"):
               EXPECT[_cid] = ("red", "green")
           EXPECT["logs.traceback"] = ("any", "green")
+          EXPECT_SD = {k: ("green", "green") for k in ("base.stack", "base.blob", "base.nodes", "base.traffic", "sd.setting_off", "sd.setting_on", "api.no5xx")}
+          for _p in ("on1", "on2", "off1", "off2"):
+              for _x in ("a", "b"):
+                  for _k in ("xhttp", "reality"):
+                      EXPECT_SD["sd.%s.%s.%s" % (_p, _x, _k)] = ("green", "green")
+
+
+          def expectations():
+              return EXPECT_SD if mode() == "shutdown" else EXPECT
 
 
           def read_results(path):
@@ -2064,7 +2123,7 @@ jobs:
               idx = 0 if LANE == "control" else 1
               table = []
               bad = 0
-              for cid, exp in EXPECT.items():
+              for cid, exp in expectations().items():
                   want = exp[idx]
                   r = last.get(cid)
                   got = "missing" if r is None else word(r["ok"])
@@ -2104,7 +2163,8 @@ jobs:
               lanes = {"control": read_results(os.path.join(dir_control, "results.jsonl")), "candidate": read_results(os.path.join(dir_candidate, "results.jsonl"))}
               last = {ln: {r["id"]: r for r in rows} for ln, rows in lanes.items()}
               out = ["| check | expect control | control | expect candidate | candidate | candidate numbers |", "|---|---|---|---|---|---|"]
-              for cid, (ec, en) in EXPECT.items():
+              exp = EXPECT_SD if any(r["id"].startswith("sd.") for rows in lanes.values() for r in rows) else EXPECT
+              for cid, (ec, en) in exp.items():
                   rc_, rn = last["control"].get(cid), last["candidate"].get(cid)
                   out.append("| %s | %s | %s | %s | %s | %s |" % (cid, ec, word(rc_["ok"]) if rc_ else "missing", en, word(rn["ok"]) if rn else "missing", key_numbers(rn).replace("|", "/") if rn else ""))
               text = "\n".join(out)
@@ -2114,6 +2174,18 @@ jobs:
                   with open(summ, "a") as f:
                       f.write("## Control and candidate side by side\n\n" + text + "\n")
               return 0
+
+
+          SHUTDOWN_MODE_COMMANDS = {"images", "stack", "blob", "nodes", "shutdown", "logs", "verdict", "compare"}
+
+
+          def skip_unless_full(name, fn):
+              def inner(*a):
+                  if mode() == "shutdown" and name not in SHUTDOWN_MODE_COMMANDS:
+                      log("skipped in MODE=shutdown:", name)
+                      return 0
+                  return fn(*a)
+              return inner
 
 
           COMMANDS = {
@@ -2132,6 +2204,7 @@ jobs:
               "endhang": cmd_endhang,
               "dashboard": cmd_dashboard,
               "perms": cmd_perms,
+              "shutdown": cmd_shutdown,
               "resetall": cmd_resetall,
               "logs": cmd_logs,
               "verdict": cmd_verdict,
@@ -2140,7 +2213,7 @@ jobs:
 
 
           if __name__ == "__main__":
-              sys.exit(COMMANDS[sys.argv[1]](*sys.argv[2:]) or 0)
+              sys.exit(skip_unless_full(sys.argv[1], COMMANDS[sys.argv[1]])(*sys.argv[2:]) or 0)
           EOF
           python3 -m py_compile "$RUNNER_TEMP/tp/tp.py"
           sha256sum "$RUNNER_TEMP/tp/tp.py"
@@ -2201,6 +2274,9 @@ jobs:
 
       - name: "Connection-limit release permission"
         run: python3 "$TP" perms
+
+      - name: "Panel stop with and without stop_nodes_on_shutdown"
+        run: python3 "$TP" shutdown
 
       - name: "Reset all usage"
         run: python3 "$TP" resetall
