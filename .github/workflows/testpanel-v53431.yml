@@ -1131,18 +1131,45 @@ jobs:
               record("legacy.rows", ok, image="control", push_to_nodes_seconds=prop, downloads={n: list(dl[n][:2]) for n in names}, billed=cur, waited=waited, rows=rows)
 
 
+          SPECS4 = [("a", "xhttp"), ("a", "reality"), ("b", "xhttp"), ("b", "reality")]
+
+
+          def live_users(prefix):
+              names = ["%s-%s-%s" % (prefix, x, k[0]) for x, k in SPECS4]
+              ports = alloc(len(names))
+              entries = []
+              for i, (n, (x, k)) in enumerate(zip(names, SPECS4)):
+                  ucreate(n, status="active", data_limit=0)
+                  entries.append((ports[i], proxy_outbound(sub_configs(n), NODES[x][k])))
+              prop = wait_on_nodes(names, ("a", "b"))
+              client_up(prefix, client_conf(entries), ports)
+              base = {n: int(uget(n)[1].get("used_traffic") or 0) for n in names}
+              grows = {n: Grow(ports[i], burl("b60m"), "1500k", 150, os.path.join(W, "%s.bin" % n)) for i, n in enumerate(names)}
+              for g in grows.values():
+                  g.start()
+              return names, base, grows, prop
+
+
+          def live_finish(prefix, check, names, base, grows, before, extra):
+              for g in grows.values():
+                  g.join(200)
+              client_down(prefix)
+              res = {n: grows[n].result or ("000", grows[n].size(), 0.0, -1) for n in names}
+              cur, waited = wait_usage(names, base, {n: max(res[n][1], 1) for n in names})
+              for n, (x, k) in zip(names, SPECS4):
+                  size = res[n][1]
+                  delta = cur.get(n, 0) - base[n]
+                  ok, lo, hi = bounds(delta, size)
+                  record("%s.%s.%s" % (check, x, k), ok and size > 0, user=n, node=x, protocol=k, curl=list(res[n]), bytes_before=before.get(n), delta=delta, diff=delta - size, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, **extra)
+
+
           @guard
           def cmd_swap():
               st = load()
               tgt = target_image()
-              ucreate("tp-swap", status="active", data_limit=0)
-              prop = wait_on_nodes(["tp-swap"], ("b",))
-              ports = user_client("tp-swap", [("b", "reality")])
-              base = int(uget("tp-swap")[1].get("used_traffic") or 0)
-              g = Grow(ports[0], burl("b60m"), "1500k", 150, os.path.join(W, "swap.bin"))
-              g.start()
+              names, base, grows, prop = live_users("tp-swap")
               time.sleep(12)
-              size_at_stop = g.size()
+              before = {n: g.size() for n, g in grows.items()}
               save_panel_log("panel-phase1-control")
               t_stop = time.time()
               rc, _, err = run(["docker", "stop", "-t", "30", "tp-panel"], timeout=90)
@@ -1156,17 +1183,10 @@ jobs:
               record("swap.alembic", after == st.get("alembic_initial") and bool(after), before=st.get("alembic_initial"), after=after, image=tgt)
               nodes = nodes_wait_all(180)
               record("swap.nodes", all(v["connected"] for v in nodes.values()) and code == 401 and lc == 200, nodes=nodes, stop_seconds=stop_s, downtime=downtime, http_after=code, login=lc)
-              g.join(200)
+              for g in grows.values():
+                  g.join(200)
               record("swap.node_calls", None, **node_calls_since(t_stop - 2))
-              client_down("tp-swap")
-              res = g.result or ("000", g.size(), 0.0, -1)
-              size = res[1]
-              cur, waited = wait_usage(["tp-swap"], {"tp-swap": base}, {"tp-swap": max(size, 1)})
-              delta = cur.get("tp-swap", 0) - base
-              ok, lo, hi = bounds(delta, size)
-              if res[0] != "200":
-                  diag_client("tp-swap")
-              record("bill.swap", ok and size > 0, node="b", protocol="reality", push_to_nodes_seconds=prop, curl=list(res), bytes_before_stop=size_at_stop, delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited)
+              live_finish("tp-swap", "bill.swap", names, base, grows, before, {"downtime": downtime, "push_to_nodes_seconds": prop})
 
 
           @guard
@@ -1203,29 +1223,19 @@ jobs:
                   ok, lo, hi = bounds(delta, size)
                   c, u, _ = api("GET", "/api/user/%s/usage?group_by_node=true&period=hour&start=%s" % (n, start))
                   record("bill.%s.%s" % (x, k), ok and size > 0, user=n, node=x, protocol=k, push_to_nodes_seconds=prop, source=res[n][1], http=res[n][0][0], downloaded=size, seconds=res[n][0][2], delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, usage_http=c, usage_by_node=mask(json.dumps(u))[:400])
-              ucreate("tp-rst", status="active", data_limit=0)
-              wait_on_nodes(["tp-rst"], ("a",))
-              ports = user_client("tp-rst", [("a", "xhttp")])
-              base = int(uget("tp-rst")[1].get("used_traffic") or 0)
-              g = Grow(ports[0], burl("b60m"), "1500k", 150, os.path.join(W, "rst.bin"))
-              g.start()
+              names, base, grows, prop = live_users("tp-rst")
               time.sleep(12)
-              size_at = g.size()
+              before = {n: g.size() for n, g in grows.items()}
               t_r = time.time()
               rc, _, err = run(["docker", "restart", "-t", "30", "tp-panel"], timeout=120)
               code, up = wait_401()
               downtime = round(time.time() - t_r, 1)
               lc, _ = login("owner", "tpowner")
               nodes = nodes_wait_all(180)
-              g.join(200)
+              for g in grows.values():
+                  g.join(200)
               record("restart.node_calls", None, **node_calls_since(t_r - 2))
-              client_down("tp-rst")
-              res = g.result or ("000", g.size(), 0.0, -1)
-              size = res[1]
-              cur, waited = wait_usage(["tp-rst"], {"tp-rst": base}, {"tp-rst": max(size, 1)})
-              delta = cur.get("tp-rst", 0) - base
-              ok, lo, hi = bounds(delta, size)
-              record("bill.restart", ok and size > 0 and code == 401, node="a", protocol="xhttp", curl=list(res), bytes_before_restart=size_at, restart_rc=rc, downtime=downtime, nodes=nodes, delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited)
+              live_finish("tp-rst", "bill.restart", names, base, grows, before, {"downtime": downtime, "restart_rc": rc, "http_after": code, "nodes": nodes})
 
 
           def role_and_reseller():
@@ -1945,7 +1955,11 @@ jobs:
 
 
           EXPECT = {}
-          for _cid in ("cl.release.readonly", "base.stack", "base.blob", "base.nodes", "base.traffic", "legacy.rows", "swap.alembic", "swap.nodes", "bill.swap", "bill.a.xhttp", "bill.a.reality", "bill.b.xhttp", "bill.b.reality", "bill.restart", "f4.setup", "oh.first", "en.put.precondition", "en.disabled.precondition", "en.bulk.precondition", "np.renewed", "free.reset_all.nodes", "cc.usage", "cc.no5xx", "cc.deadlock", "cc.nodes", "endhang.converged", "ui.render", "ui.login", "ui.sweep", "ui.users_usage", "api.no5xx"):
+          for _x in ("a", "b"):
+              for _k in ("xhttp", "reality"):
+                  EXPECT["bill.swap.%s.%s" % (_x, _k)] = ("green", "green")
+                  EXPECT["bill.restart.%s.%s" % (_x, _k)] = ("green", "green")
+          for _cid in ("cl.release.readonly", "base.stack", "base.blob", "base.nodes", "base.traffic", "legacy.rows", "swap.alembic", "swap.nodes", "bill.a.xhttp", "bill.a.reality", "bill.b.xhttp", "bill.b.reality", "f4.setup", "oh.first", "en.put.precondition", "en.disabled.precondition", "en.bulk.precondition", "np.renewed", "free.reset_all.nodes", "cc.usage", "cc.no5xx", "cc.deadlock", "cc.nodes", "endhang.converged", "ui.render", "ui.login", "ui.sweep", "ui.users_usage", "api.no5xx"):
               EXPECT[_cid] = ("green", "green")
           for _x in ("a", "b"):
               for _k in ("disable", "enable", "limit", "unlimit", "stream_disable", "stream_tick"):
