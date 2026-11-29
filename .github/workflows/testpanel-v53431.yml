@@ -1686,11 +1686,13 @@ jobs:
 
           @guard
           def cmd_f3():
+              stale = []
               rounds = []
               for r, dms in ((0, 0), (1, 0), (2, 3)):
                   res = f3_round_expire(r, 300, dms)
                   log("F3 expire round", r, json.dumps(res)[:1500])
                   rounds.append(res)
+                  stale += res.get("overwritten_sample") or []
               lost = sum(x.get("admin_edit_overwritten", 0) for x in rounds)
               record("f3.expire", lost == 0 and all("error" not in x for x in rounds), overwritten_total=lost, rounds=rounds)
               rounds = []
@@ -1698,10 +1700,21 @@ jobs:
                   res = f3_round_limit(r, 120, dms)
                   log("F3 limit round", r, json.dumps(res)[:1500])
                   rounds.append(res)
+                  stale += res.get("overwritten_sample") or []
               lost = sum(x.get("admin_edit_overwritten", 0) for x in rounds)
               record("f3.limit", lost == 0 and all("error" not in x for x in rounds), overwritten_total=lost, rounds=rounds)
               res = {x: compare_node(x) for x in NODES}
               record("f3.nodes", all(r.get("ok") for r in res.values()), **res)
+              stale = stale[:3]
+              results = {}
+              if stale:
+                  ids = {n: vless_id(uget(n)[1]) for n in stale}
+                  ports = multi_client("f3stale", [(n, ("a", "xhttp")) for n in stale], ids)
+                  for n in stale:
+                      c, o = uget(n)
+                      results[n] = {"status": o.get("status"), "expire": o.get("expire"), "data_limit": o.get("data_limit"), "used": o.get("used_traffic"), "traffic_works_on_node_a": works(ports[n], 6)}
+                  client_down("f3stale")
+              record("f3.stale_traffic", not any(v["traffic_works_on_node_a"] for v in results.values()), users_checked=len(stale), results=results)
 
 
           def slow_mode(mode):
@@ -1753,7 +1766,14 @@ jobs:
               s.join(40)
               lat = s.summary()
               ok_b, t_b, ob = node_wait(nb, 240)
-              conv = wait_converge("b", 240)
+              t_c = time.monotonic()
+              b_ok, b_detail = False, None
+              while time.monotonic() - t_c < 240:
+                  b_ok, b_detail = node_has("b", present, absent)
+                  if b_ok:
+                      break
+                  time.sleep(2)
+              conv = {"ok": b_ok, "changed_users": len(present) + len(absent), "detail": b_detail, "seconds": round(time.monotonic() - t_c, 1), "whole_list": compare_node("b")}
               wb.halt.set()
               wb.join(30)
               record("slow.%s.api" % mode, lat["p95"] is not None and lat["p95"] < 2.0 and (lat["max"] or 0) < 10 and set(lat["codes"]) == {"200"}, **lat)
@@ -1933,7 +1953,7 @@ jobs:
           for _m in ("pause", "netem"):
               for _k in ("api", "node_a", "converge"):
                   EXPECT["slow.%s.%s" % (_m, _k)] = ("green", "green")
-          for _cid in ("img.deps", "cl.release.update", "f3.nodes", "oh.tick.started", "oh.tick.raise", "f4.reseller", "en.put.started", "en.put.raise", "en.disabled.started", "en.disabled.raise", "en.bulk.started", "en.bulk.raise", "free.put", "free.bulk_limit", "free.reset", "free.bulk_reset", "free.reset_all", "f3.expire", "f3.limit"):
+          for _cid in ("img.deps", "cl.release.update", "f3.nodes", "f3.stale_traffic", "oh.tick.started", "oh.tick.raise", "f4.reseller", "en.put.started", "en.put.raise", "en.disabled.started", "en.disabled.raise", "en.bulk.started", "en.bulk.raise", "free.put", "free.bulk_limit", "free.reset", "free.bulk_reset", "free.reset_all", "f3.expire", "f3.limit"):
               EXPECT[_cid] = ("red", "green")
           EXPECT["logs.traceback"] = ("any", "green")
 
