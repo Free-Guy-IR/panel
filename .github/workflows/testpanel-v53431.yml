@@ -1,0 +1,2001 @@
+name: Test panel v5.34.31
+
+on:
+  push:
+    branches:
+      - "ci-v53431-testpanel"
+
+permissions:
+  contents: read
+
+jobs:
+  lane:
+    name: lane ${{ matrix.lane }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [control, candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    env:
+      LANE: ${{ matrix.lane }}
+      IMAGES_FILE: ci/testpanel/images.conf
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Write the harness
+        run: |
+          mkdir -p "$RUNNER_TEMP/tp"
+          cat > "$RUNNER_TEMP/tp/tp.py" <<'EOF'
+          import concurrent.futures as cf
+          import datetime as dtm
+          import glob
+          import json
+          import os
+          import re
+          import secrets
+          import socket
+          import subprocess
+          import sys
+          import threading
+          import time
+          import traceback
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import uuid
+          from collections import Counter
+
+          W = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "tp")
+          SEC = os.path.join(W, "sec")
+          LOGS = os.path.join(W, "logs")
+          STATE = os.path.join(W, "state.json")
+          RESULTS = os.path.join(W, "results.jsonl")
+          LANE = os.environ.get("LANE", "control")
+          IMAGES_FILE = os.environ.get("IMAGES_FILE", "ci/testpanel/images.conf")
+          BASE = "http://127.0.0.1:8000"
+          BLOB = "http://172.17.0.1:18088"
+          CF_URL = "https://speed.cloudflare.com/__down?bytes=%d"
+          MB = 1024 * 1024
+          DAY = 86400
+          NODES = {
+              "a": {"api": 25051, "maint": 25061, "xhttp": 25081, "reality": 25091, "image": "NODE_A"},
+              "b": {"api": 26051, "maint": 26061, "xhttp": 26081, "reality": 26091, "image": "NODE_B"},
+          }
+          INNER = {"api": 25051, "xhttp": 25081, "reality": 25091}
+          TAGS = {"xhttp": "tp-xhttp", "reality": "tp-reality"}
+          MYSQL_FLAGS = [
+              "--mysqlx=OFF",
+              "--bind-address=127.0.0.1",
+              "--character_set_server=utf8mb4",
+              "--collation_server=utf8mb4_unicode_ci",
+              "--host-cache-size=0",
+              "--innodb-open-files=1024",
+              "--innodb-buffer-pool-size=256M",
+              "--innodb-buffer-pool-instances=1",
+              "--general_log=0",
+              "--slow_query_log=1",
+              "--slow_query_log_file=/var/lib/mysql/slow.log",
+              "--long_query_time=2",
+              "--skip-log-bin",
+          ]
+          BRIDGE_PROBE = "python -c \"import importlib.metadata as m; print('pasarguard-node-bridge ' + m.version('pasarguard-node-bridge'))\""
+          ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+          SUB_RE = re.compile(r"/sub/[^/\s\"'?]+")
+          LONG_RE = re.compile(r"[A-Za-z0-9+/_=-]{28,}")
+          CALLS = []
+          CALLS_LOCK = threading.Lock()
+
+
+          def stamp():
+              return dtm.datetime.now(dtm.UTC).strftime("%H:%M:%S.%f")[:-3]
+
+
+          def iso(ts):
+              return dtm.datetime.fromtimestamp(ts, dtm.UTC).isoformat()
+
+
+          def log(*a):
+              print(stamp(), *a, flush=True)
+
+
+          KNOWN = []
+
+
+          def known_secrets():
+              if not KNOWN:
+                  for f in glob.glob(os.path.join(SEC, "*")):
+                      try:
+                          with open(f) as fh:
+                              for part in re.split(r"[\s=]+", fh.read()):
+                                  if len(part) >= 12:
+                                      KNOWN.append(part)
+                      except OSError:
+                          pass
+              return KNOWN
+
+
+          def mask(t):
+              t = ANSI.sub("", t or "")
+              for s in known_secrets():
+                  t = t.replace(s, "<s>")
+              t = UUID_RE.sub("<uuid>", t)
+              t = SUB_RE.sub("/sub/<t>", t)
+              return LONG_RE.sub("<m>", t)
+
+
+          def run(cmd, timeout=180, stdin=None):
+              try:
+                  p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=stdin)
+                  return p.returncode, p.stdout or "", p.stderr or ""
+              except subprocess.TimeoutExpired as e:
+                  out = e.stdout.decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+                  return 124, out, "timeout after %ss" % timeout
+
+
+          def sudo(cmd, timeout=60):
+              return run(["sudo"] + cmd, timeout=timeout)
+
+
+          def load():
+              try:
+                  with open(STATE) as f:
+                      return json.load(f)
+              except OSError:
+                  return {}
+
+
+          def save(st):
+              tmp = STATE + ".tmp"
+              with open(tmp, "w") as f:
+                  json.dump(st, f, indent=1)
+              os.replace(tmp, STATE)
+
+
+          def sput(name, value):
+              os.makedirs(SEC, mode=0o700, exist_ok=True)
+              fd = os.open(os.path.join(SEC, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+              os.write(fd, value.encode())
+              os.close(fd)
+
+
+          def sget(name):
+              with open(os.path.join(SEC, name)) as f:
+                  return f.read().strip()
+
+
+          def images():
+              out = {}
+              with open(IMAGES_FILE) as f:
+                  for line in f:
+                      line = line.strip()
+                      if "=" in line:
+                          k, v = line.split("=", 1)
+                          out[k.strip()] = v.strip()
+              return out
+
+
+          def target_image():
+              im = load().get("images") or images()
+              return im["CANDIDATE_PANEL"] if LANE == "candidate" else im["CONTROL_PANEL"]
+
+
+          def record(cid, ok, **data):
+              rec = {"lane": LANE, "id": cid, "ok": ok, "at": stamp(), "data": data}
+              with open(RESULTS, "a") as f:
+                  f.write(json.dumps(rec, default=str) + "\n")
+              word = {True: "GREEN", False: "RED", None: "INFO"}[ok]
+              log("CHECK", cid, word, json.dumps(data, default=str)[:2500])
+
+
+          def route(path):
+              p = path.split("?")[0]
+              if p.startswith("/api/user/"):
+                  rest = p[len("/api/user/"):].split("/", 1)
+                  p = "/api/user/{u}" + ("/" + rest[1] if len(rest) > 1 else "")
+              p = re.sub(r"^/api/node/\d+", "/api/node/{id}", p)
+              if p.startswith("/api/admin/") and not p.startswith("/api/admin/token"):
+                  p = "/api/admin/{a}"
+              return p
+
+
+          def api(method, path, body=None, tok="owner", form=None, timeout=40):
+              hd = {"Accept": "application/json", "User-Agent": "tp-harness"}
+              data = None
+              if body is not None:
+                  data = json.dumps(body).encode()
+                  hd["Content-Type"] = "application/json"
+              if form is not None:
+                  data = urllib.parse.urlencode(form).encode()
+                  hd["Content-Type"] = "application/x-www-form-urlencoded"
+              if tok:
+                  hd["Authorization"] = "Bearer " + sget("tok_" + tok)
+              req = urllib.request.Request(BASE + path, data=data, method=method, headers=hd)
+              t0 = time.monotonic()
+              code, raw = 0, b""
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      code, raw = r.status, r.read()
+              except urllib.error.HTTPError as e:
+                  code, raw = e.code, e.read()
+              except Exception as e:
+                  raw = json.dumps({"error": type(e).__name__}).encode()
+              dt = time.monotonic() - t0
+              with CALLS_LOCK:
+                  CALLS.append((method, route(path), code, round(dt, 4), time.time()))
+              try:
+                  obj = json.loads(raw) if raw else None
+              except Exception:
+                  obj = None
+              return code, obj, dt
+
+
+          def detail(obj):
+              if isinstance(obj, dict) and "detail" in obj:
+                  return mask(json.dumps(obj["detail"]))[:300]
+              if isinstance(obj, dict) and "error" in obj:
+                  return obj["error"]
+              return ""
+
+
+          def calls_summary(since=0.0):
+              with CALLS_LOCK:
+                  rows = [c for c in CALLS if c[4] >= since]
+              codes = Counter(c[2] for c in rows)
+              bad = Counter("%s %s %s" % (c[0], c[1], c[2]) for c in rows if c[2] >= 500)
+              conn = Counter("%s %s" % (c[0], c[1]) for c in rows if c[2] == 0)
+              lat = sorted(c[3] for c in rows)
+              return {
+                  "calls": len(rows),
+                  "codes": {str(k): v for k, v in sorted(codes.items())},
+                  "http5xx": sum(v for k, v in codes.items() if k >= 500),
+                  "conn_errors": codes.get(0, 0),
+                  "bad_routes": dict(bad.most_common(8)),
+                  "conn_routes": dict(conn.most_common(5)),
+                  "p50": quant(lat, 0.5),
+                  "p95": quant(lat, 0.95),
+                  "max": round(lat[-1], 3) if lat else None,
+              }
+
+
+          def quant(sorted_vals, q):
+              if not sorted_vals:
+                  return None
+              i = min(len(sorted_vals) - 1, int(round(q * (len(sorted_vals) - 1))))
+              return round(sorted_vals[i], 3)
+
+
+          def strong_pw():
+              return "Tp" + secrets.token_hex(10) + "Qz#47"
+
+
+          def pdt(v):
+              if v is None or v == "":
+                  return None
+              if isinstance(v, (int, float)):
+                  return dtm.datetime.fromtimestamp(v, dtm.UTC)
+              d = dtm.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+              if d.tzinfo is None:
+                  d = d.replace(tzinfo=dtm.UTC)
+              return d
+
+
+          def epoch(v):
+              d = pdt(v)
+              return None if d is None else d.timestamp()
+
+
+          def parallel(fn, items, workers=16):
+              with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+                  return list(ex.map(fn, items))
+
+
+          def mysql(sql, timeout=60):
+              rc, out, err = run(["docker", "exec", "-e", "Q=" + sql, "tp-mysql", "sh", "-c", 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql -h127.0.0.1 -P3306 -u"$MYSQL_USER" -N -B pasarguard -e "$Q"'], timeout=timeout)
+              rows = [line.split("\t") for line in out.splitlines() if line.strip()]
+              return rc, rows, err
+
+
+          def save_panel_log(label, container="tp-panel"):
+              os.makedirs(LOGS, exist_ok=True)
+              rc, out, err = run(["docker", "logs", container], timeout=120)
+              path = os.path.join(LOGS, "%s.log" % label)
+              with open(path, "w") as f:
+                  f.write(out + err)
+              return path
+
+
+          def panel_log_since(ts):
+              rc, out, err = run(["docker", "logs", "--since", str(int(ts)), "tp-panel"], timeout=120)
+              return out + err
+
+
+          def panel_up(img, name="tp-panel"):
+              run(["docker", "rm", "-f", name])
+              rc, out, err = run(["docker", "run", "-d", "--name", name, "--network", "host", "--restart", "no", "--env-file", os.path.join(SEC, "panel.env"), "-v", os.path.join(W, "pgdata") + ":/var/lib/pasarguard", img], timeout=180)
+              if rc != 0:
+                  raise RuntimeError("panel start rc=%s %s" % (rc, mask(err)[-300:]))
+              return wait_401()
+
+
+          def wait_401(limit=300):
+              t0 = time.monotonic()
+              code = 0
+              while time.monotonic() - t0 < limit:
+                  code, _, _ = api("GET", "/api/system", tok=None, timeout=5)
+                  if code == 401:
+                      break
+                  time.sleep(0.5)
+              return code, round(time.monotonic() - t0, 1)
+
+
+          def login(label, username):
+              pw = sget("pw_" + label)
+              code, o, dt = api("POST", "/api/admin/token", tok=None, form={"username": username, "password": pw, "grant_type": "password"})
+              sput("tok_" + label, (o or {}).get("access_token") or "")
+              return code, round(dt, 3)
+
+
+          def ucreate(name, tok="owner", **kw):
+              st = load()
+              body = {"username": name, "proxy_settings": {}, "group_ids": [st["group"]], "data_limit_reset_strategy": "no_reset"}
+              body.update(kw)
+              code, o, dt = api("POST", "/api/user", body, tok=tok)
+              if code != 201:
+                  log("POST /api/user", name, "http", code, detail(o))
+              return code, o or {}
+
+
+          def uget(name, tok="owner"):
+              code, o, _ = api("GET", "/api/user/" + urllib.parse.quote(name), tok=tok)
+              return code, o or {}
+
+
+          def uput(name, body, tok="owner"):
+              code, o, _ = api("PUT", "/api/user/" + urllib.parse.quote(name), body, tok=tok)
+              if code != 200:
+                  log("PUT /api/user", name, sorted(body), "http", code, detail(o))
+              return code, o or {}
+
+
+          def ustate(o):
+              return {
+                  "status": o.get("status"),
+                  "used": o.get("used_traffic"),
+                  "limit": o.get("data_limit"),
+                  "expire": o.get("expire"),
+                  "ohd": o.get("on_hold_expire_duration"),
+                  "oht": o.get("on_hold_timeout"),
+              }
+
+
+          def vless_id(o):
+              return ((o.get("proxy_settings") or {}).get("vless") or {}).get("id")
+
+
+          def sub_configs(name, tok="owner"):
+              code, o = uget(name, tok)
+              path = urllib.parse.urlparse(o.get("subscription_url") or "").path.rstrip("/")
+              if code != 200 or "/sub/" not in path:
+                  raise RuntimeError("no subscription path for %s (http %s)" % (name, code))
+              last = None
+              for i in range(4):
+                  try:
+                      req = urllib.request.Request(BASE + path + "/xray", headers={"User-Agent": "tp-client"})
+                      with urllib.request.urlopen(req, timeout=30) as r:
+                          confs = json.loads(r.read())
+                      return confs if isinstance(confs, list) else [confs]
+                  except Exception as e:
+                      last = e
+                      time.sleep(2)
+              raise RuntimeError("subscription fetch failed for %s: %s" % (name, type(last).__name__))
+
+
+          def proxy_outbound(confs, port):
+              hits = []
+              for c in confs:
+                  for ob in c.get("outbounds", []):
+                      s = ob.get("settings") or {}
+                      vn = s.get("vnext") or []
+                      p = vn[0].get("port") if vn else s.get("port")
+                      a = vn[0].get("address") if vn else s.get("address")
+                      if p is not None and int(p) == port and a == "127.0.0.1":
+                          hits.append(ob)
+                          break
+              if len(hits) != 1:
+                  raise RuntimeError("%d subscription configs use 127.0.0.1:%d" % (len(hits), port))
+              return json.loads(json.dumps(hits[0]))
+
+
+          def set_uuid(ob, uid):
+              s = ob.get("settings") or {}
+              if s.get("vnext"):
+                  for v in s["vnext"]:
+                      for u in v.get("users", []):
+                          u["id"] = uid
+              elif "id" in s:
+                  s["id"] = uid
+              return ob
+
+
+          def client_conf(entries):
+              inb, outb, rules = [], [], []
+              for i, (sport, ob) in enumerate(entries):
+                  o = json.loads(json.dumps(ob))
+                  o["tag"] = "p%d" % i
+                  outb.append(o)
+                  inb.append({"tag": "s%d" % i, "listen": "127.0.0.1", "port": sport, "protocol": "socks", "settings": {"auth": "noauth", "udp": False}})
+                  rules.append({"type": "field", "inboundTag": ["s%d" % i], "outboundTag": "p%d" % i})
+              outb.append({"protocol": "freedom", "tag": "direct"})
+              return {"log": {"loglevel": "warning"}, "inbounds": inb, "outbounds": outb, "routing": {"domainStrategy": "AsIs", "rules": rules}}
+
+
+          def alloc(n):
+              st = load()
+              p = st.get("next_port", 31000)
+              st["next_port"] = p + n
+              save(st)
+              return list(range(p, p + n))
+
+
+          def client_up(name, conf, ports):
+              st = load()
+              os.makedirs(os.path.join(W, "clients"), exist_ok=True)
+              path = os.path.join(W, "clients", name + ".json")
+              with open(path, "w") as f:
+                  json.dump(conf, f)
+              os.chmod(path, 0o644)
+              cname = "tp-cl-" + name
+              run(["docker", "rm", "-f", cname])
+              rc, out, err = run(["docker", "run", "-d", "--name", cname, "--network", "host", "--restart", "no", "-e", "XRAY_LOCATION_ASSET=/usr/local/share/xray", "-v", path + ":/etc/xc.json:ro", "--entrypoint", "/usr/local/bin/xray", st["images"]["NODE_A"], "run", "-c", "/etc/xc.json"])
+              if rc != 0:
+                  raise RuntimeError("client %s start rc=%s %s" % (name, rc, mask(err)[-300:]))
+              pending = set(ports)
+              deadline = time.monotonic() + 40
+              while pending and time.monotonic() < deadline:
+                  for p in list(pending):
+                      with socket.socket() as s:
+                          s.settimeout(0.5)
+                          if s.connect_ex(("127.0.0.1", p)) == 0:
+                              pending.discard(p)
+                  if pending:
+                      time.sleep(0.3)
+              if pending:
+                  rc, out, err = run(["docker", "logs", "--tail", "20", cname])
+                  raise RuntimeError("client %s: %d socks ports not listening: %s" % (name, len(pending), mask(out + err)[-400:]))
+              return cname
+
+
+          def client_down(name):
+              run(["docker", "rm", "-f", "tp-cl-" + name])
+
+
+          def user_client(name, specs, tok="owner"):
+              confs = sub_configs(name, tok)
+              ports = alloc(len(specs))
+              entries = [(ports[i], proxy_outbound(confs, NODES[x][k])) for i, (x, k) in enumerate(specs)]
+              client_up(name, client_conf(entries), ports)
+              return ports
+
+
+          def multi_client(cname, items, ids):
+              templates = {}
+              for u, spec in items:
+                  if spec not in templates:
+                      templates[spec] = proxy_outbound(sub_configs(u), NODES[spec[0]][spec[1]])
+              ports = alloc(len(items))
+              entries = []
+              for i, (u, spec) in enumerate(items):
+                  uid = ids.get(u) or vless_id(uget(u)[1])
+                  entries.append((ports[i], set_uuid(json.loads(json.dumps(templates[spec])), uid)))
+              client_up(cname, client_conf(entries), ports)
+              return {u: ports[i] for i, (u, spec) in enumerate(items)}
+
+
+          def curl(sport, url, timeout=60, rate=None, out=None):
+              cmd = ["curl", "-s", "-o", out or "/dev/null", "-m", str(timeout), "-w", "%{http_code} %{size_download} %{time_total}", "--socks5-hostname", "127.0.0.1:%d" % sport]
+              if rate:
+                  cmd += ["--limit-rate", rate]
+              cmd.append(url)
+              rc, o, e = run(cmd, timeout=timeout + 20)
+              parts = (o or "").split()
+              try:
+                  return parts[0], int(float(parts[1])), round(float(parts[2]), 2), rc
+              except Exception:
+                  return "000", 0, 0.0, rc
+
+
+          def works(sport, t=5):
+              code, size, _, _ = curl(sport, burl("b1k"), timeout=t)
+              return code == "200" and size == 1024
+
+
+          def wait_usage(names, base, want, tok="owner", limit=200, settle=36):
+              t0 = time.monotonic()
+              cur, last, changed = {}, None, time.monotonic()
+              while True:
+                  for n in names:
+                      c, o = uget(n, tok)
+                      if c == 200:
+                          cur[n] = int(o.get("used_traffic") or 0)
+                  snap = dict(cur)
+                  if snap != last:
+                      last, changed = snap, time.monotonic()
+                  reached = all(n in cur and cur[n] - base.get(n, 0) >= 0.8 * want[n] for n in names)
+                  if reached and time.monotonic() - changed >= settle:
+                      break
+                  if time.monotonic() - t0 > limit:
+                      break
+                  time.sleep(3)
+              return cur, round(time.monotonic() - t0, 1)
+
+
+          def bounds(delta, x):
+              lo, hi = 0.8 * x, 1.25 * x + 2 * MB
+              return lo <= delta <= hi, int(lo), int(hi)
+
+
+          def wait_status(name, want, limit, tok="owner", every=0.5):
+              t0 = time.monotonic()
+              o = {}
+              while time.monotonic() - t0 < limit:
+                  c, o = uget(name, tok)
+                  if o.get("status") in want:
+                      return o, time.time(), round(time.monotonic() - t0, 2)
+                  time.sleep(every)
+              return o, None, round(time.monotonic() - t0, 2)
+
+
+          def node_wait(nid, limit=180, want="connected"):
+              t0 = time.monotonic()
+              last = None
+              o = {}
+              while time.monotonic() - t0 < limit:
+                  c, o, _ = api("GET", "/api/node/%d" % nid)
+                  o = o or {}
+                  cur = (o.get("status"), o.get("node_version"), o.get("xray_version"))
+                  if cur != last:
+                      log("node", nid, "t=%.1fs" % (time.monotonic() - t0), "http", c, "status", cur[0], "node_version", cur[1], "core", cur[2], "message", mask(o.get("message") or "")[:200])
+                      last = cur
+                  if o.get("status") == want:
+                      return True, round(time.monotonic() - t0, 1), o
+                  time.sleep(2)
+              return False, round(time.monotonic() - t0, 1), o
+
+
+          def nodes_wait_all(limit=180):
+              st = load()
+              out = {}
+              for x, nid in st["node_ids"].items():
+                  ok, t, o = node_wait(nid, limit)
+                  out[x] = {"connected": ok, "seconds": t, "node_version": o.get("node_version"), "core": o.get("xray_version")}
+              return out
+
+
+          def netem(container, spec):
+              rc, pid, _ = run(["docker", "inspect", "-f", "{{.State.Pid}}", container])
+              pid = pid.strip()
+              if spec:
+                  return sudo(["nsenter", "-t", pid, "-n", "tc", "qdisc", "replace", "dev", "eth0", "root", "netem"] + spec.split())
+              return sudo(["nsenter", "-t", pid, "-n", "tc", "qdisc", "del", "dev", "eth0", "root"])
+
+
+          def db_delay(ms):
+              sudo(["tc", "qdisc", "del", "dev", "lo", "root"])
+              if not ms:
+                  return 0, "", ""
+              steps = [
+                  ["tc", "qdisc", "add", "dev", "lo", "root", "handle", "1:", "prio", "bands", "4", "priomap"] + ["0"] * 16,
+                  ["tc", "qdisc", "add", "dev", "lo", "parent", "1:4", "handle", "40:", "netem", "delay", "%dms" % ms],
+                  ["tc", "filter", "add", "dev", "lo", "protocol", "ip", "parent", "1:0", "prio", "1", "u32", "match", "ip", "sport", "3306", "0xffff", "flowid", "1:4"],
+              ]
+              for s in steps:
+                  rc, out, err = sudo(s)
+                  if rc != 0:
+                      sudo(["tc", "qdisc", "del", "dev", "lo", "root"])
+                      return rc, out, err
+              return 0, "", ""
+
+
+          def xray_api_port(x):
+              st = load()
+              cached = (st.get("xapi") or {}).get(x)
+              cands = [cached] if cached else []
+              rc, out, _ = run(["docker", "exec", "tp-node-" + x, "cat", "/proc/net/tcp"], timeout=20)
+              for line in out.splitlines()[1:]:
+                  parts = line.split()
+                  if len(parts) > 3 and parts[3] == "0A":
+                      ip, port = parts[1].split(":")
+                      p = int(port, 16)
+                      if ip == "0100007F" and p not in cands:
+                          cands.append(p)
+              for p in cands:
+                  rc, o, e = run(["docker", "exec", "tp-node-" + x, "/usr/local/bin/xray", "api", "inboundusercount", "--server=127.0.0.1:%d" % p, "-tag=" + TAGS["xhttp"]], timeout=20)
+                  if rc == 0 and re.search(r"\d", o):
+                      st = load()
+                      st.setdefault("xapi", {})[x] = p
+                      save(st)
+                      return p
+              return None
+
+
+          def node_users(x):
+              p = xray_api_port(x)
+              if not p:
+                  return None
+              sets = {}
+              for kind, tag in TAGS.items():
+                  rc, out, err = run(["docker", "exec", "tp-node-" + x, "/usr/local/bin/xray", "api", "inbounduser", "--server=127.0.0.1:%d" % p, "-tag=" + tag], timeout=60)
+                  if rc != 0:
+                      log("inbounduser", x, tag, "rc", rc, mask(err)[-200:])
+                      return None
+                  emails = re.findall(r'"email"\s*:\s*"([^"]+)"', out)
+                  sets[kind] = {e.split(".", 1)[1] if "." in e else e for e in emails}
+              return sets
+
+
+          def expected_on_nodes():
+              rc, rows, err = mysql("SELECT username FROM users WHERE status IN ('active','on_hold')")
+              if rc != 0:
+                  return None
+              return {r[0] for r in rows}
+
+
+          def compare_node(x, expected=None):
+              exp = expected if expected is not None else expected_on_nodes()
+              got = node_users(x)
+              if got is None or exp is None:
+                  return {"ok": False, "reason": "listing failed", "expected": None if exp is None else len(exp)}
+              res = {"ok": True, "expected": len(exp)}
+              for kind, s in got.items():
+                  missing, extra = exp - s, s - exp
+                  res[kind] = {"count": len(s), "missing": len(missing), "extra": len(extra), "missing_sample": sorted(missing)[:3], "extra_sample": sorted(extra)[:3]}
+                  if missing or extra:
+                      res["ok"] = False
+              return res
+
+
+          def wait_converge(x, limit=240):
+              t0 = time.monotonic()
+              res = {}
+              while time.monotonic() - t0 < limit:
+                  res = compare_node(x)
+                  if res.get("ok"):
+                      break
+                  time.sleep(3)
+              res["seconds"] = round(time.monotonic() - t0, 1)
+              return res
+
+
+          class Sampler(threading.Thread):
+              def __init__(self, every=0.5):
+                  super().__init__(daemon=True)
+                  self.every = every
+                  self.halt = threading.Event()
+                  self.samples = []
+
+              def run(self):
+                  while not self.halt.is_set():
+                      code, _, dt = api("GET", "/api/system", timeout=30)
+                      self.samples.append((time.time(), code, dt))
+                      self.halt.wait(self.every)
+
+              def summary(self):
+                  lat = sorted(s[2] for s in self.samples)
+                  codes = Counter(s[1] for s in self.samples)
+                  return {"n": len(lat), "p50": quant(lat, 0.5), "p95": quant(lat, 0.95), "max": round(lat[-1], 3) if lat else None, "codes": {str(k): v for k, v in codes.items()}}
+
+
+          class Grow(threading.Thread):
+              def __init__(self, sport, url, rate, timeout, path):
+                  super().__init__(daemon=True)
+                  self.args = (sport, url, timeout, rate, path)
+                  self.path = path
+                  self.result = None
+
+              def run(self):
+                  sport, url, timeout, rate, path = self.args
+                  self.result = curl(sport, url, timeout=timeout, rate=rate, out=path)
+
+              def size(self):
+                  try:
+                      return os.path.getsize(self.path)
+                  except OSError:
+                      return 0
+
+
+          def watch_stop(g, t_cut, limit=60, quiet=4.0):
+              last_size, last_change = g.size(), time.time()
+              while time.time() - t_cut < limit and g.is_alive():
+                  time.sleep(0.2)
+                  s = g.size()
+                  if s != last_size:
+                      last_size, last_change = s, time.time()
+                  elif time.time() - last_change >= quiet:
+                      break
+              return round(last_change - t_cut, 2), last_size, g.is_alive()
+
+
+          def measure(sports, want_fail, limit=30, every=0.3):
+              t0 = time.time()
+              at = {}
+              while time.time() - t0 < limit and len(at) < len(sports):
+                  for p in sports:
+                      if p in at:
+                          continue
+                      ok = works(p, t=4)
+                      if ok != want_fail:
+                          at[p] = round(time.time() - t0, 2)
+                  if len(at) < len(sports):
+                      time.sleep(every)
+              confirm = 0
+              for _ in range(3):
+                  if all((not works(p, t=4)) if want_fail else works(p, t=4) for p in sports):
+                      confirm += 1
+                  time.sleep(0.5)
+              return {str(p): at.get(p) for p in sports}, confirm
+
+
+          def guard(fn):
+              def inner():
+                  t0 = time.time()
+                  try:
+                      fn()
+                  except Exception as e:
+                      log("SCENARIO ERROR", fn.__name__, type(e).__name__, mask(str(e))[:600])
+                      log(mask(traceback.format_exc())[-3000:])
+                      record("error.%s" % fn.__name__, False, error=type(e).__name__, message=mask(str(e))[:400])
+                  finally:
+                      record("calls.%s" % fn.__name__, None, **calls_summary(t0))
+              inner.__name__ = fn.__name__
+              return inner
+
+
+          SIZES = {"b1k": 1024, "b1m": MB, "b2m": 2 * MB, "b3m": 3 * MB, "b5m": 5 * MB, "b20m": 20 * MB, "b60m": 60 * MB}
+
+
+          def blob():
+              return load().get("blob", BLOB)
+
+
+          def burl(name):
+              st = load()
+              if st.get("blob_mode") == "cloudflare":
+                  return CF_URL % SIZES[name]
+              return st.get("blob", BLOB) + "/" + name
+
+
+          def core_conf(pvk, sid):
+              return {
+                  "log": {"loglevel": "warning"},
+                  "inbounds": [
+                      {
+                          "tag": TAGS["xhttp"],
+                          "listen": "0.0.0.0",
+                          "port": INNER["xhttp"],
+                          "protocol": "vless",
+                          "settings": {"clients": [], "decryption": "none"},
+                          "streamSettings": {"network": "xhttp", "security": "none", "xhttpSettings": {"path": "/tpx", "mode": "auto"}},
+                          "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+                      },
+                      {
+                          "tag": TAGS["reality"],
+                          "listen": "0.0.0.0",
+                          "port": INNER["reality"],
+                          "protocol": "vless",
+                          "settings": {"clients": [], "decryption": "none"},
+                          "streamSettings": {
+                              "network": "tcp",
+                              "security": "reality",
+                              "realitySettings": {"show": False, "dest": "www.google.com:443", "xver": 0, "serverNames": ["www.google.com"], "privateKey": pvk, "shortIds": [sid]},
+                          },
+                          "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"]},
+                      },
+                  ],
+                  "outbounds": [{"protocol": "freedom", "tag": "DIRECT"}, {"protocol": "blackhole", "tag": "BLOCK"}],
+              }
+
+
+          def fatal(fn):
+              def inner(*a):
+                  try:
+                      return fn(*a)
+                  except Exception as e:
+                      log("FATAL", fn.__name__, type(e).__name__, mask(str(e))[:600])
+                      log(mask(traceback.format_exc())[-3000:])
+                      record("fatal.%s" % fn.__name__, False, error=type(e).__name__, message=mask(str(e))[:400])
+                      return 1
+              inner.__name__ = fn.__name__
+              return inner
+
+
+          def cmd_images():
+              im = images()
+              st = load()
+              st["images"] = im
+              save(st)
+              need = ["CONTROL_PANEL", "CANDIDATE_PANEL", "NODE_A", "NODE_B", "MYSQL", "PYTHON"]
+              info = {}
+              for k in need:
+                  ref = im[k]
+                  ok = False
+                  for i in range(6):
+                      rc, out, err = run(["docker", "pull", "-q", ref], timeout=900)
+                      if rc == 0:
+                          ok = True
+                          break
+                      log("pull", k, "try", i + 1, "rc", rc, mask(err)[-200:])
+                      time.sleep(10 * (i + 1))
+                  if not ok:
+                      raise RuntimeError("pull failed for " + k)
+                  rc, out, _ = run(["docker", "image", "inspect", "-f", "{{.Id}} {{json .RepoDigests}} {{.Created}} {{.Architecture}}", ref])
+                  log("IMAGE", k, ref, out.strip())
+                  info[k] = {"ref": ref, "inspect": out.strip()[:500]}
+              for k in ("CONTROL_PANEL", "CANDIDATE_PANEL"):
+                  rc, out, err = run(["docker", "run", "--rm", "--entrypoint", "sh", im[k], "-c", BRIDGE_PROBE], timeout=180)
+                  lines = out.strip().splitlines()
+                  info[k]["bridge"] = (lines[-1] if lines else "rc=%s %s" % (rc, mask(err)[-160:]))[:160]
+              for k in ("NODE_A", "NODE_B"):
+                  rc, out, err = run(["docker", "run", "--rm", "--entrypoint", "/usr/local/bin/xray", im[k], "version"], timeout=90)
+                  rc2, rev, _ = run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "org.opencontainers.image.revision"}}', im[k]])
+                  lines = out.strip().splitlines()
+                  info[k]["xray"] = (lines[0] if lines else "")[:160]
+                  info[k]["revision"] = rev.strip()
+              st = load()
+              st["image_info"] = info
+              save(st)
+              record("img.refs", None, lane_target=target_image(), **info)
+              return 0
+
+
+          def cmd_stack():
+              st = load()
+              im = st["images"]
+              for d in (SEC, LOGS, os.path.join(W, "mysql"), os.path.join(W, "pgdata")):
+                  os.makedirs(d, exist_ok=True)
+              os.chmod(SEC, 0o700)
+              os.chmod(os.path.join(W, "pgdata"), 0o777)
+              dbpw = secrets.token_hex(16)
+              env = [("MYSQL_ROOT_PASSWORD", secrets.token_hex(16)), ("MYSQL_ROOT_HOST", "%"), ("MYSQL_DATABASE", "pasarguard"), ("MYSQL_USER", "pasarguard"), ("MYSQL_PASSWORD", dbpw)]
+              sput("mysql.env", "".join("%s=%s\n" % kv for kv in env))
+              run(["docker", "rm", "-f", "tp-mysql"])
+              rc, out, err = run(["docker", "run", "-d", "--name", "tp-mysql", "--network", "host", "--restart", "no", "--env-file", os.path.join(SEC, "mysql.env"), "-v", os.path.join(W, "mysql") + ":/var/lib/mysql", im["MYSQL"]] + MYSQL_FLAGS, timeout=180)
+              if rc != 0:
+                  raise RuntimeError("mysql start rc=%s %s" % (rc, mask(err)[-300:]))
+              t0 = time.monotonic()
+              ready = False
+              while time.monotonic() - t0 < 300:
+                  rc, out, err = run(["docker", "exec", "tp-mysql", "sh", "-c", 'MYSQL_PWD="$MYSQL_PASSWORD" mysqladmin ping -h127.0.0.1 -P3306 -u"$MYSQL_USER" --silent'], timeout=20)
+                  if rc == 0:
+                      ready = True
+                      break
+                  time.sleep(2)
+              rc, rows, err = mysql("SELECT VERSION(), @@innodb_buffer_pool_size, @@transaction_isolation, @@max_connections, @@time_zone")
+              mysql_info = rows[0] if rows else [mask(err)[-200:]]
+              log("mysql ready", ready, "after", round(time.monotonic() - t0, 1), "s:", mysql_info)
+              url = "mysql+asyncmy://pasarguard:%s@127.0.0.1:3306/pasarguard" % dbpw
+              penv = [("SQLALCHEMY_DATABASE_URL", url), ("UVICORN_HOST", "127.0.0.1"), ("UVICORN_PORT", "8000"), ("SQLALCHEMY_POOL_SIZE", "25"), ("SQLALCHEMY_MAX_OVERFLOW", "25"), ("JOB_RECORD_USER_USAGES_INTERVAL", "30")]
+              sput("panel.env", "".join("%s=%s\n" % kv for kv in penv))
+              code, up = panel_up(im["CONTROL_PANEL"])
+              log("panel (control image) answered", code, "after", up, "s")
+              rc, out, err = run(["docker", "exec", "tp-panel", "pasarguard-cli", "generate-temp-key"], timeout=180)
+              raw = ANSI.sub("", out + err)
+              m = re.search(r"Temp key:\s*(\S+)", raw)
+              if not m:
+                  raise RuntimeError("no temp key (rc=%s): %s" % (rc, mask(raw)[-300:]))
+              sput("pw_owner", strong_pw())
+              c_owner, o, _ = api("POST", "/api/setup/owner", {"key": m.group(1), "username": "tpowner", "password": sget("pw_owner")}, tok=None)
+              log("POST /api/setup/owner http", c_owner, detail(o))
+              c_login, dt = login("owner", "tpowner")
+              c_me, me, _ = api("GET", "/api/admin")
+              me = me or {}
+              rc, al, _ = mysql("SELECT version_num FROM alembic_version")
+              st = load()
+              st["alembic_initial"] = [r[0] for r in al]
+              save(st)
+              role = me.get("role")
+              ok = ready and str(mysql_info[0]).startswith("9.7.2") and code == 401 and c_owner == 201 and c_login == 200 and c_me == 200
+              record("base.stack", ok, mysql=mysql_info, panel_401_after=up, setup_owner=c_owner, login=c_login, admin=c_me, admin_name=me.get("username"), is_sudo=me.get("is_sudo"), role=role.get("name") if isinstance(role, dict) else me.get("role_id"), alembic=st["alembic_initial"])
+              return 0 if ok else 1
+
+
+          def cmd_blob():
+              st = load()
+              d = os.path.join(W, "blob")
+              os.makedirs(d, exist_ok=True)
+              for n, s in SIZES.items():
+                  with open(os.path.join(d, n), "wb") as f:
+                      left = s
+                      while left:
+                          chunk = os.urandom(min(left, MB))
+                          f.write(chunk)
+                          left -= len(chunk)
+                  os.chmod(os.path.join(d, n), 0o644)
+              os.chmod(d, 0o755)
+              rc, gw, _ = run(["docker", "network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}"])
+              gw = gw.strip() or "172.17.0.1"
+              st = load()
+              st["blob"] = "http://%s:18088" % gw
+              save(st)
+              run(["docker", "rm", "-f", "tp-blob"])
+              rc, out, err = run(["docker", "run", "-d", "--name", "tp-blob", "--network", "host", "--restart", "no", "-v", d + ":/blob:ro", st["images"]["PYTHON"], "python", "-m", "http.server", "18088", "--bind", "0.0.0.0", "--directory", "/blob"], timeout=120)
+              probe = ""
+              ok = False
+              for _ in range(40):
+                  rc2, probe, e = run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code} %{size_download}", st["blob"] + "/b1k"], timeout=10)
+                  if probe.startswith("200 1024"):
+                      ok = True
+                      break
+                  time.sleep(1)
+              record("base.blob", ok, start_rc=rc, probe=probe, gateway=gw)
+              return 0 if ok else 1
+
+
+          def cmd_nodes():
+              st = load()
+              im = st["images"]
+              rc, out, err = run(["docker", "run", "--rm", "--entrypoint", "/usr/local/bin/xray", im["NODE_A"], "x25519"], timeout=90)
+              m = re.search(r"(?i)private\s*key:\s*(\S+)", out)
+              if not m:
+                  raise RuntimeError("x25519 output not parsed (rc=%s)" % rc)
+              sput("reality_pvk", m.group(1))
+              sid = secrets.token_hex(4)
+              certs = {}
+              for x, p in NODES.items():
+                  d = os.path.join(W, "nodes", x)
+                  os.makedirs(os.path.join(d, "certs"), exist_ok=True)
+                  rc, o, e = run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "7", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost", "-keyout", os.path.join(d, "certs", "ssl_key.pem"), "-out", os.path.join(d, "certs", "ssl_cert.pem")], timeout=60)
+                  if rc != 0:
+                      raise RuntimeError("openssl rc=%s %s" % (rc, e[-200:]))
+                  for f in ("ssl_key.pem", "ssl_cert.pem"):
+                      os.chmod(os.path.join(d, "certs", f), 0o644)
+                  os.chmod(os.path.join(d, "certs"), 0o755)
+                  key = str(uuid.uuid4())
+                  sput("node_" + x, key)
+                  env = [("SERVICE_PORT", str(INNER["api"])), ("NODE_HOST", "0.0.0.0"), ("SSL_CERT_FILE", "/var/lib/pg-node/certs/ssl_cert.pem"), ("SSL_KEY_FILE", "/var/lib/pg-node/certs/ssl_key.pem"), ("API_KEY", key), ("SERVICE_PROTOCOL", "grpc")]
+                  sput("node_%s.env" % x, "".join("%s=%s\n" % kv for kv in env))
+                  run(["docker", "rm", "-f", "tp-node-" + x])
+                  pub = []
+                  for kind in ("api", "xhttp", "reality"):
+                      pub += ["-p", "127.0.0.1:%d:%d" % (p[kind], INNER[kind])]
+                  rc, o, e = run(["docker", "run", "-d", "--name", "tp-node-" + x, "--restart", "no"] + pub + ["--env-file", os.path.join(SEC, "node_%s.env" % x), "-v", os.path.join(d, "certs") + ":/var/lib/pg-node/certs:ro", im[p["image"]]], timeout=120)
+                  if rc != 0:
+                      raise RuntimeError("node %s start rc=%s %s" % (x, rc, mask(e)[-300:]))
+                  with open(os.path.join(d, "certs", "ssl_cert.pem")) as f:
+                      certs[x] = f.read().strip()
+              c, o, _ = api("POST", "/api/core", {"name": "tp-core", "config": core_conf(sget("reality_pvk"), sid), "exclude_inbound_tags": [], "fallbacks_inbound_tags": []})
+              if c != 201:
+                  raise RuntimeError("core http %s %s" % (c, detail(o)))
+              st = load()
+              st["core"] = o["id"]
+              save(st)
+              hosts = {}
+              prio = 1
+              for x in ("a", "b"):
+                  for kind in ("xhttp", "reality"):
+                      remark = "tp-%s-%s" % (x, kind)
+                      c, o, _ = api("POST", "/api/host/", {"remark": remark, "address": ["127.0.0.1"], "port": NODES[x][kind], "inbound_tag": TAGS[kind], "priority": prio})
+                      if c != 201:
+                          raise RuntimeError("host %s http %s %s" % (remark, c, detail(o)))
+                      hosts[remark] = o["id"]
+                      prio += 1
+              c, o, _ = api("POST", "/api/group", {"name": "tp-all", "inbound_tags": list(TAGS.values())})
+              if c != 201:
+                  raise RuntimeError("group http %s %s" % (c, detail(o)))
+              st = load()
+              st["hosts"] = hosts
+              st["group"] = o["id"]
+              save(st)
+              ids = {}
+              for x in ("a", "b"):
+                  p = NODES[x]
+                  body = {"name": "tp-node-" + x, "address": "127.0.0.1", "port": p["api"], "api_port": p["maint"], "usage_coefficient": 1, "connection_type": "grpc", "server_ca": certs[x], "keep_alive": 60, "core_config_id": st["core"], "api_key": sget("node_" + x)}
+                  c, o, _ = api("POST", "/api/node", body)
+                  if c not in (200, 201):
+                      raise RuntimeError("node %s http %s %s" % (x, c, detail(o)))
+                  ids[x] = o["id"]
+              st = load()
+              st["node_ids"] = ids
+              save(st)
+              status = nodes_wait_all(180)
+              record("base.nodes", all(v["connected"] for v in status.values()), nodes=status, core=st["core"], hosts=len(hosts), group=st["group"])
+              c, o = ucreate("tp-self", status="active", data_limit=0)
+              specs = [("a", "xhttp"), ("a", "reality"), ("b", "xhttp"), ("b", "reality")]
+              ports = user_client("tp-self", specs)
+              probes = {}
+              for (x, k), sp in zip(specs, ports):
+                  probes["%s-%s" % (x, k)] = {"local": works(sp, 10), "cloudflare": curl(sp, CF_URL % 1000, 20)[0]}
+              if not any(v["local"] for v in probes.values()) and all(v["cloudflare"] == "200" for v in probes.values()):
+                  st = load()
+                  st["blob_mode"] = "cloudflare"
+                  save(st)
+                  log("local download server unreachable through the nodes; using speed.cloudflare.com for sized downloads")
+                  for (x, k), sp in zip(specs, ports):
+                      probes["%s-%s" % (x, k)]["fallback"] = works(sp, 10)
+              client_down("tp-self")
+              xapi = {x: xray_api_port(x) for x in NODES}
+              listing = {x: compare_node(x) for x in NODES}
+              record("base.traffic", all(v["local"] or v.get("fallback") for v in probes.values()) and all(xapi.values()), probes=probes, mode=load().get("blob_mode", "local"), xray_api_ports=xapi, node_lists=listing)
+              return 0 if all(v["connected"] for v in status.values()) else 1
+
+
+          @guard
+          def cmd_legacy():
+              names = ["tp-leg%d" % i for i in range(1, 6)]
+              ids = {}
+              for n in names:
+                  c, o = ucreate(n, status="active", data_limit=100 * MB)
+                  ids[n] = vless_id(o)
+              ports = multi_client("leg", [(n, ("a", "xhttp")) for n in names], ids)
+              dl = dict(zip(names, parallel(lambda n: curl(ports[n], burl("b3m"), 90), names, 8)))
+              client_down("leg")
+              cur, waited = wait_usage(names, {n: 0 for n in names}, {n: max(dl[n][1], 1) for n in names})
+              rows = {}
+              for n in names:
+                  c, o = uput(n, {"status": "on_hold", "on_hold_expire_duration": DAY, "data_limit": MB})
+                  c2, o2 = uget(n)
+                  rows[n] = dict(ustate(o2), put=c)
+              st = load()
+              st["legacy"] = names
+              save(st)
+              ok = all(r["status"] == "limited" and r["expire"] is None and r["ohd"] == DAY for r in rows.values())
+              record("legacy.rows", ok, image="control", downloads={n: list(dl[n][:2]) for n in names}, billed=cur, waited=waited, rows=rows)
+
+
+          @guard
+          def cmd_swap():
+              st = load()
+              tgt = target_image()
+              ucreate("tp-swap", status="active", data_limit=0)
+              ports = user_client("tp-swap", [("b", "reality")])
+              base = int(uget("tp-swap")[1].get("used_traffic") or 0)
+              g = Grow(ports[0], burl("b60m"), "1500k", 150, os.path.join(W, "swap.bin"))
+              g.start()
+              time.sleep(12)
+              size_at_stop = g.size()
+              save_panel_log("panel-phase1-control")
+              t_stop = time.time()
+              rc, _, err = run(["docker", "stop", "-t", "30", "tp-panel"], timeout=90)
+              stop_s = round(time.time() - t_stop, 1)
+              run(["docker", "rm", "tp-panel"])
+              code, up = panel_up(tgt)
+              downtime = round(time.time() - t_stop, 1)
+              lc, _ = login("owner", "tpowner")
+              rc, al, _ = mysql("SELECT version_num FROM alembic_version")
+              after = [r[0] for r in al]
+              record("swap.alembic", after == st.get("alembic_initial") and bool(after), before=st.get("alembic_initial"), after=after, image=tgt)
+              nodes = nodes_wait_all(180)
+              record("swap.nodes", all(v["connected"] for v in nodes.values()) and code == 401 and lc == 200, nodes=nodes, stop_seconds=stop_s, downtime=downtime, http_after=code, login=lc)
+              g.join(200)
+              client_down("tp-swap")
+              res = g.result or ("000", g.size(), 0.0, -1)
+              size = res[1]
+              cur, waited = wait_usage(["tp-swap"], {"tp-swap": base}, {"tp-swap": max(size, 1)})
+              delta = cur.get("tp-swap", 0) - base
+              ok, lo, hi = bounds(delta, size)
+              record("bill.swap", ok and size > 0, node="b", protocol="reality", curl=list(res), bytes_before_stop=size_at_stop, delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited)
+
+
+          @guard
+          def cmd_billing():
+              specs = [("tp-bill-a-x", ("a", "xhttp")), ("tp-bill-a-r", ("a", "reality")), ("tp-bill-b-x", ("b", "xhttp")), ("tp-bill-b-r", ("b", "reality"))]
+              ports = alloc(len(specs))
+              entries = []
+              for i, (n, (x, k)) in enumerate(specs):
+                  ucreate(n, status="active", data_limit=0)
+                  entries.append((ports[i], proxy_outbound(sub_configs(n), NODES[x][k])))
+              client_up("bill", client_conf(entries), ports)
+              pmap = {n: ports[i] for i, (n, _) in enumerate(specs)}
+              names = [n for n, _ in specs]
+              base = {n: int(uget(n)[1].get("used_traffic") or 0) for n in names}
+
+              def dl(n):
+                  r = curl(pmap[n], CF_URL % 20000000, 180)
+                  if r[0] == "200" and r[1] >= 19000000:
+                      return list(r), "speed.cloudflare.com"
+                  r2 = curl(pmap[n], burl("b20m"), 180)
+                  return [r2[0], r[1] + r2[1], r2[2], r2[3]], "local after cloudflare %s/%s" % (r[0], r[1])
+
+              t0 = time.time()
+              res = dict(zip(names, parallel(dl, names, 4)))
+              client_down("bill")
+              cur, waited = wait_usage(names, base, {n: max(res[n][0][1], 1) for n in names})
+              start = urllib.parse.quote(iso(t0 - 300))
+              for n, (x, k) in specs:
+                  size = res[n][0][1]
+                  delta = cur.get(n, 0) - base[n]
+                  ok, lo, hi = bounds(delta, size)
+                  c, u, _ = api("GET", "/api/user/%s/usage?group_by_node=true&period=hour&start=%s" % (n, start))
+                  record("bill.%s.%s" % (x, k), ok and size > 0, user=n, node=x, protocol=k, source=res[n][1], http=res[n][0][0], downloaded=size, seconds=res[n][0][2], delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited, usage_http=c, usage_by_node=mask(json.dumps(u))[:400])
+              ucreate("tp-rst", status="active", data_limit=0)
+              ports = user_client("tp-rst", [("a", "xhttp")])
+              base = int(uget("tp-rst")[1].get("used_traffic") or 0)
+              g = Grow(ports[0], burl("b60m"), "1500k", 150, os.path.join(W, "rst.bin"))
+              g.start()
+              time.sleep(12)
+              size_at = g.size()
+              t_r = time.time()
+              rc, _, err = run(["docker", "restart", "-t", "30", "tp-panel"], timeout=120)
+              code, up = wait_401()
+              downtime = round(time.time() - t_r, 1)
+              lc, _ = login("owner", "tpowner")
+              nodes = nodes_wait_all(180)
+              g.join(200)
+              client_down("tp-rst")
+              res = g.result or ("000", g.size(), 0.0, -1)
+              size = res[1]
+              cur, waited = wait_usage(["tp-rst"], {"tp-rst": base}, {"tp-rst": max(size, 1)})
+              delta = cur.get("tp-rst", 0) - base
+              ok, lo, hi = bounds(delta, size)
+              record("bill.restart", ok and size > 0 and code == 401, node="a", protocol="xhttp", curl=list(res), bytes_before_restart=size_at, restart_rc=rc, downtime=downtime, nodes=nodes, delta=delta, ratio=round(delta / size, 4) if size else None, lo=lo, hi=hi, waited=waited)
+
+
+          def role_and_reseller():
+              body = {
+                  "name": "tp-one-day",
+                  "permissions": {"users": {"create": True, "read": True, "update": True, "delete": True}},
+                  "limits": {"max_users": None, "data_limit_min": None, "data_limit_max": 200 * MB, "expire_min": None, "expire_max": DAY, "min_hwid_per_user": None, "max_hwid_per_user": None},
+                  "features": {"can_use_reset_strategy": True, "can_use_next_plan": True},
+                  "access": {"require_template": False, "allowed_template_ids": None, "allowed_group_ids": None},
+              }
+              c, o, _ = api("POST", "/api/admin-role", body)
+              if c != 201:
+                  record("f4.setup", False, role=c, detail=detail(o))
+                  raise RuntimeError("admin-role http %s %s" % (c, detail(o)))
+              sput("pw_reseller", strong_pw())
+              c2, o2, _ = api("POST", "/api/admin", {"username": "tpreseller", "password": sget("pw_reseller"), "role_id": o["id"]})
+              lc, _ = login("reseller", "tpreseller")
+              record("f4.setup", c == 201 and c2 == 201 and lc == 200, role=c, admin=c2, login=lc, role_id=o["id"], admin_detail=detail(o2))
+              return o["id"]
+
+
+          @guard
+          def cmd_onhold():
+              t_start = time.time()
+              role_and_reseller()
+              users = {}
+
+              def mk(n, tok="owner", **kw):
+                  c, o = ucreate(n, tok=tok, **kw)
+                  users[n] = o
+                  return c
+
+              mk("tp-ohf", status="on_hold", on_hold_expire_duration=DAY, data_limit=1024 * MB)
+              mk("tp-oht", status="on_hold", on_hold_expire_duration=DAY, data_limit=MB)
+              mk("tp-np", status="active", data_limit=MB, next_plan={"data_limit": 100 * MB, "expire": 7 * DAY, "add_remaining_traffic": False})
+              mk("tp-rf4", tok="reseller", status="active", data_limit=100 * MB, expire=int(time.time()) + DAY // 2)
+              for n in ("tp-enp", "tp-end", "tp-enb"):
+                  mk(n, status="active", data_limit=100 * MB)
+              created = {n: (users[n].get("status"), users[n].get("expire"), users[n].get("on_hold_expire_duration")) for n in users}
+              log("created", json.dumps(created))
+              ids = {n: vless_id(o) for n, o in users.items()}
+              plan = [("tp-ohf", ("a", "xhttp"), "b1m"), ("tp-oht", ("b", "xhttp"), "b5m"), ("tp-np", ("b", "reality"), "b3m"), ("tp-rf4", ("a", "reality"), "b3m"), ("tp-enp", ("a", "reality"), "b3m"), ("tp-end", ("b", "xhttp"), "b3m"), ("tp-enb", ("a", "xhttp"), "b3m")]
+              ports = multi_client("oh", [(n, spec) for n, spec, _ in plan], ids)
+              t_traffic = time.time()
+              dl = dict(zip([p[0] for p in plan], parallel(lambda p: curl(ports[p[0]], burl(p[2]), 90), plan, 8)))
+              log("downloads", json.dumps({n: list(v[:3]) for n, v in dl.items()}))
+              client_down("oh")
+              done = {}
+              seen_used = {}
+              t0 = time.monotonic()
+              while time.monotonic() - t0 < 180 and len(done) < len(plan):
+                  now_ts = time.time()
+                  if "tp-ohf" not in done:
+                      c, o = uget("tp-ohf")
+                      if o.get("status") == "active":
+                          done["tp-ohf"] = (o, now_ts)
+                  if "tp-oht" not in done:
+                      c, o = uget("tp-oht")
+                      if o.get("status") == "limited":
+                          done["tp-oht"] = (o, now_ts)
+                  if "tp-np" not in done:
+                      c, o = uget("tp-np")
+                      if o.get("status") == "active" and (o.get("data_limit") or 0) == 100 * MB and int(o.get("used_traffic") or 0) < MB:
+                          done["tp-np"] = (o, now_ts)
+                  for n in ("tp-rf4", "tp-enp", "tp-end", "tp-enb"):
+                      if n in done:
+                          continue
+                      c, o = uget(n, "reseller" if n == "tp-rf4" else "owner")
+                      u = int(o.get("used_traffic") or 0)
+                      prev = seen_used.get(n)
+                      if prev is None or prev[0] != u:
+                          seen_used[n] = (u, time.monotonic())
+                      elif u >= 0.8 * dl[n][1] and time.monotonic() - prev[1] >= 36:
+                          done[n] = (o, now_ts)
+                  time.sleep(1)
+              log("watch done", sorted(done), "after", round(time.monotonic() - t0, 1), "s")
+
+              o, seen = done.get("tp-ohf", (uget("tp-ohf")[1], None))
+              e = epoch(o.get("expire"))
+              ok = o.get("status") == "active" and seen is not None and e is not None and t_traffic - 5 <= e - DAY <= seen + 5
+              record("oh.first", ok, traffic_at=iso(t_traffic), seen_active_at=iso(seen) if seen else None, expire=o.get("expire"), start_minus_traffic=round(e - DAY - t_traffic, 1) if e else None, state=ustate(o), download=list(dl["tp-ohf"][:2]))
+
+              o, seen = done.get("tp-oht", (uget("tp-oht")[1], None))
+              e = epoch(o.get("expire"))
+              lines = [mask(line)[:220] for line in panel_log_since(t_start).splitlines() if '"tp-oht"' in line][:8]
+              ok = o.get("status") == "limited" and e is not None and t_traffic - 5 <= e - DAY <= (seen or time.time()) + 5 and o.get("on_hold_expire_duration") is None
+              record("oh.tick.started", ok, state=ustate(o), seen_limited_at=iso(seen) if seen else None, traffic_at=iso(t_traffic), start_minus_traffic=round(e - DAY - t_traffic, 1) if e else None, download=list(dl["tp-oht"][:2]), log=lines)
+              c, o2 = uput("tp-oht", {"data_limit": 100 * MB})
+              record("oh.tick.raise", c == 200 and o2.get("status") == "active" and o2.get("expire") is not None, http=c, state=ustate(o2))
+
+              o, seen = done.get("tp-rf4", (uget("tp-rf4", "reseller")[1], None))
+              pre = ustate(o)
+              c1, o1 = uput("tp-rf4", {"status": "on_hold", "on_hold_expire_duration": DAY, "data_limit": MB}, tok="reseller")
+              t2 = time.time()
+              c2, o2 = uput("tp-rf4", {"data_limit": 100 * MB}, tok="reseller")
+              e2 = epoch(o2.get("expire"))
+              ok = c1 == 200 and c2 == 200 and o2.get("status") == "active" and e2 is not None and e2 <= t2 + DAY + 5
+              record("f4.reseller", ok, role_expire_max=DAY, billed_before=pre, put1=dict(ustate(o1), http=c1), put2=dict(ustate(o2), http=c2), expire_minus_put2=round(e2 - t2, 1) if e2 else None)
+
+              for path, n in (("put", "tp-enp"), ("disabled", "tp-end"), ("bulk", "tp-enb")):
+                  c1, _ = uput(n, {"status": "on_hold", "on_hold_expire_duration": DAY})
+                  c2, _, _ = api("PUT", "/api/user/%s/disabled" % n, {"disabled": True})
+                  c3, _ = uput(n, {"data_limit": MB})
+                  c, pre = uget(n)
+                  pre_ok = pre.get("status") == "disabled" and pre.get("expire") is None and pre.get("on_hold_expire_duration") == DAY and int(pre.get("used_traffic") or 0) > MB
+                  record("en.%s.precondition" % path, pre_ok, setup_http=[c1, c2, c3], state=ustate(pre))
+                  t_en = time.time()
+                  if path == "put":
+                      ce, _ = uput(n, {"status": "active"})
+                  elif path == "disabled":
+                      ce, _, _ = api("PUT", "/api/user/%s/disabled" % n, {"disabled": False})
+                  else:
+                      ce, _, _ = api("POST", "/api/users/bulk/enable", {"ids": [pre.get("id")]})
+                  c, post = uget(n)
+                  e = epoch(post.get("expire"))
+                  ok = ce == 200 and post.get("status") == "limited" and e is not None and abs(e - DAY - t_en) <= 10 and post.get("on_hold_expire_duration") is None
+                  record("en.%s.started" % path, ok, enable_http=ce, after=ustate(post), start_minus_enable=round(e - DAY - t_en, 1) if e else None)
+                  cr, orr = uput(n, {"data_limit": 100 * MB})
+                  record("en.%s.raise" % path, cr == 200 and orr.get("status") == "active" and orr.get("expire") is not None, http=cr, state=ustate(orr))
+
+              legacy = load().get("legacy") or []
+              for kind, n in zip(("put", "bulk_limit", "reset", "bulk_reset"), legacy[:4]):
+                  c, pre = uget(n)
+                  t_f = time.time()
+                  if kind == "put":
+                      cf_, _ = uput(n, {"data_limit": 100 * MB})
+                  elif kind == "bulk_limit":
+                      cf_, _, _ = api("POST", "/api/users/bulk/data_limit", {"amount": 100 * MB, "users": [pre.get("id")]})
+                  elif kind == "reset":
+                      cf_, _, _ = api("POST", "/api/user/%s/reset" % n)
+                  else:
+                      cf_, _, _ = api("POST", "/api/users/bulk/reset", {"ids": [pre.get("id")]})
+                  c, post = uget(n)
+                  e = epoch(post.get("expire"))
+                  ok = cf_ == 200 and post.get("status") == "active" and e is not None and abs(e - DAY - t_f) <= 10 and post.get("on_hold_expire_duration") is None
+                  record("free.%s" % kind, ok, user=n, http=cf_, before=ustate(pre), after=ustate(post), start_minus_action=round(e - DAY - t_f, 1) if e else None)
+
+              o, seen = done.get("tp-np", (uget("tp-np")[1], None))
+              e = epoch(o.get("expire"))
+              ok = seen is not None and o.get("status") == "active" and o.get("data_limit") == 100 * MB and e is not None and t_traffic - 5 <= e - 7 * DAY <= seen + 5 and not o.get("next_plan")
+              record("np.renewed", ok, state=ustate(o), next_plan_after=o.get("next_plan"), seen_at=iso(seen) if seen else None, traffic_at=iso(t_traffic), start_minus_traffic=round(e - 7 * DAY - t_traffic, 1) if e else None, download=list(dl["tp-np"][:2]))
+
+
+          @guard
+          def cmd_cut():
+              for x in ("a", "b"):
+                  n = "tp-cut-" + x
+                  ucreate(n, status="active", data_limit=0)
+                  ports = user_client(n, [(x, "xhttp"), (x, "reality")])
+                  before, bconf = measure(ports, want_fail=False, limit=20)
+                  c, _, _ = api("PUT", "/api/user/%s/disabled" % n, {"disabled": True})
+                  at, conf = measure(ports, want_fail=True, limit=30)
+                  record("cut.%s.disable" % x, c == 200 and bconf == 3 and conf == 3 and all(v is not None and v <= 10 for v in at.values()), http=c, seconds_to_fail=at, confirm=conf, worked_before=bconf)
+                  c, _, _ = api("PUT", "/api/user/%s/disabled" % n, {"disabled": False})
+                  at, conf = measure(ports, want_fail=False, limit=30)
+                  record("cut.%s.enable" % x, c == 200 and conf == 3 and all(v is not None and v <= 15 for v in at.values()), http=c, seconds_to_work=at, confirm=conf)
+                  base = int(uget(n)[1].get("used_traffic") or 0)
+                  r = curl(ports[0], burl("b3m"), 60)
+                  cur, waited = wait_usage([n], {n: base}, {n: max(r[1], 1)})
+                  c, o = uput(n, {"data_limit": MB})
+                  at, conf = measure(ports, want_fail=True, limit=30)
+                  record("cut.%s.limit" % x, c == 200 and o.get("status") == "limited" and conf == 3 and all(v is not None and v <= 10 for v in at.values()), http=c, status=o.get("status"), used=o.get("used_traffic"), seconds_to_fail=at, confirm=conf, waited=waited)
+                  c, o = uput(n, {"data_limit": 0})
+                  at, conf = measure(ports, want_fail=False, limit=30)
+                  record("cut.%s.unlimit" % x, c == 200 and o.get("status") == "active" and conf == 3 and all(v is not None and v <= 15 for v in at.values()), http=c, status=o.get("status"), seconds_to_work=at, confirm=conf)
+                  client_down(n)
+                  m = "tp-cutl-" + x
+                  ucreate(m, status="active", data_limit=0)
+                  p2 = user_client(m, [(x, "reality")])
+                  g = Grow(p2[0], burl("b60m"), "800k", 120, os.path.join(W, "cutl-%s.bin" % x))
+                  g.start()
+                  time.sleep(6)
+                  t_cut = time.time()
+                  c, _, _ = api("PUT", "/api/user/%s/disabled" % m, {"disabled": True})
+                  lat, size, alive = watch_stop(g, t_cut, limit=40)
+                  g.join(140)
+                  record("cut.%s.stream_disable" % x, c == 200 and lat <= 15 and size < 60 * MB, http=c, stream="reality", stop_after=lat, bytes=size, curl=list(g.result or []), still_running_at_check=alive)
+                  client_down(m)
+                  q = "tp-cutt-" + x
+                  ucreate(q, status="active", data_limit=6 * MB)
+                  p3 = user_client(q, [(x, "xhttp")])
+                  g = Grow(p3[0], burl("b60m"), "1000k", 150, os.path.join(W, "cutt-%s.bin" % x))
+                  g.start()
+                  o, seen, waited = wait_status(q, ("limited",), 120, every=0.5)
+                  if seen is None:
+                      record("cut.%s.stream_tick" % x, False, reason="never limited", state=ustate(o), bytes=g.size())
+                  else:
+                      lat, size, alive = watch_stop(g, seen, limit=40)
+                      record("cut.%s.stream_tick" % x, lat <= 15, stream="xhttp", limited_after=waited, stop_after=lat, bytes=size, used=o.get("used_traffic"), data_limit=6 * MB, still_running_at_check=alive)
+                  g.join(170)
+                  client_down(q)
+
+
+          @guard
+          def cmd_concurrency():
+              t_start = time.time()
+              bg = ["tp-bg-%02d" % i for i in range(16)]
+              ids = {}
+              for n in bg:
+                  c, o = ucreate(n, status="active", data_limit=0)
+                  ids[n] = vless_id(o)
+              specs = [("a", "xhttp"), ("a", "reality"), ("b", "xhttp"), ("b", "reality")]
+              ports = multi_client("bg", [(n, specs[i % 4]) for i, n in enumerate(bg)], ids)
+              base = {n: int(uget(n)[1].get("used_traffic") or 0) for n in bg}
+              halt = threading.Event()
+              got = {n: 0 for n in bg}
+              bad = {n: Counter() for n in bg}
+
+              def traffic(n):
+                  while not halt.is_set():
+                      r = curl(ports[n], burl("b2m"), 60)
+                      got[n] += r[1]
+                      if r[0] != "200":
+                          bad[n][r[0]] += 1
+                          time.sleep(0.5)
+
+              threads = [threading.Thread(target=traffic, args=(n,), daemon=True) for n in bg]
+              for t in threads:
+                  t.start()
+              names = ["tp-cc-%03d" % i for i in range(300)]
+              t_c = time.time()
+              created = parallel(lambda n: ucreate(n, status="active", data_limit=1024 * MB)[0], names, 24)
+              t_create = round(time.time() - t_c, 1)
+
+              def edit(item):
+                  i, n = item
+                  out = []
+                  c, _ = uput(n, {"data_limit": (1024 + i) * MB, "note": "tp edit %d" % i})
+                  out.append(c)
+                  if i % 5 == 0:
+                      out.append(api("PUT", "/api/user/%s/disabled" % n, {"disabled": True})[0])
+                      out.append(api("PUT", "/api/user/%s/disabled" % n, {"disabled": False})[0])
+                  if i % 7 == 0:
+                      out.append(uput(n, {"expire": int(time.time()) + 30 * DAY})[0])
+                  return out
+
+              t_e = time.time()
+              edited = parallel(edit, list(enumerate(names)), 24)
+              t_edit = round(time.time() - t_e, 1)
+              deleted = parallel(lambda n: api("DELETE", "/api/user/" + n)[0], names[-40:], 16)
+              subs = parallel(safe_sub_count, names[:30], 8)
+              time.sleep(5)
+              halt.set()
+              for t in threads:
+                  t.join(90)
+              client_down("bg")
+              cur, waited = wait_usage(bg, base, {n: max(got[n], 1) for n in bg}, limit=240)
+              total_dl = sum(got.values())
+              total_bill = sum(cur.get(n, 0) - base[n] for n in bg)
+              per = {n: [got[n], cur.get(n, 0) - base[n]] for n in bg}
+              oob = [n for n, (g_, d_) in per.items() if not bounds(d_, g_)[0]]
+              errs = {n: dict(c) for n, c in bad.items() if c}
+              record("cc.usage", not oob and total_dl > 0, downloaded=total_dl, billed=total_bill, ratio=round(total_bill / total_dl, 4) if total_dl else None, users_out_of_bounds=oob, per_user=per, curl_errors=errs, waited=waited)
+              summ = calls_summary(t_start)
+              record("cc.no5xx", summ["http5xx"] == 0 and summ["conn_errors"] == 0, create_codes=dict(Counter(created)), edit_codes=dict(Counter(c for row in edited for c in row)), delete_codes=dict(Counter(deleted)), sub_config_counts=dict(Counter(subs)), create_seconds=t_create, edit_seconds=t_edit, **summ)
+              logs = panel_log_since(t_start - 2)
+              dl_lines = [line for line in logs.splitlines() if re.search(r"(?i)deadlock|1213|lock wait timeout|1205", line)]
+              tb = logs.count("Traceback")
+              record("cc.deadlock", summ["http5xx"] == 0 and tb == 0, deadlock_lines=len(dl_lines), sample=[mask(line)[:220] for line in dl_lines[:5]], tracebacks=tb)
+              res = {}
+              for x in NODES:
+                  t0 = time.monotonic()
+                  while True:
+                      r = compare_node(x)
+                      if r.get("ok") or time.monotonic() - t0 > 120:
+                          break
+                      time.sleep(3)
+                  r["seconds"] = round(time.monotonic() - t0, 1)
+                  res[x] = r
+              record("cc.nodes", all(r.get("ok") for r in res.values()), **res)
+
+
+          def safe_sub_count(n):
+              try:
+                  return len(sub_configs(n))
+              except Exception as e:
+                  return type(e).__name__
+
+
+          def f3_phase(kind):
+              name = "tp-f3p-%s-%d" % (kind, int(time.time()))
+              if kind == "expire":
+                  ucreate(name, status="active", data_limit=0, expire=int(time.time()) + 3)
+                  o, seen, waited = wait_status(name, ("expired",), 45, every=0.05)
+                  api("DELETE", "/api/user/" + name)
+                  return seen
+              c, o = ucreate(name, status="active", data_limit=0)
+              ports = multi_client("f3p", [(name, ("a", "xhttp"))], {name: vless_id(o)})
+              curl(ports[name], burl("b1m"), 30)
+              client_down("f3p")
+              t0 = time.time()
+              seen = None
+              while time.time() - t0 < 45:
+                  c, o = uget(name)
+                  if int(o.get("used_traffic") or 0) > 0:
+                      seen = time.time()
+                      break
+                  time.sleep(0.05)
+              api("DELETE", "/api/user/" + name)
+              return seen
+
+
+          def next_slot(seen, lead):
+              k = int((time.time() + lead - seen) // 30) + 1
+              return seen + 30 * k
+
+
+          def barrage(plan, act, workers=64):
+              plan = sorted(plan, key=lambda p: p[0])
+              return parallel(act, plan, workers)
+
+
+          def f3_round_expire(r, n, delay_ms):
+              seen = f3_phase("expire")
+              if seen is None:
+                  return {"error": "expire job phase not seen"}
+              slot = next_slot(seen, 45)
+              names = ["tp-fx%d-%03d" % (r, i) for i in range(n)]
+              exp_ts = int(slot) - 8
+              codes = parallel(lambda nm: ucreate(nm, status="active", data_limit=0, expire=exp_ts)[0], names, 24)
+              late = time.time() > slot - 3
+              if delay_ms:
+                  db_delay(delay_ms)
+              plan = [(slot - 0.1 + 1.5 * i / n, nm, "delete" if (r == 0 and i % 10 == 9) else "extend") for i, nm in enumerate(names)]
+
+              def act(item):
+                  when, nm, what = item
+                  w = when - time.time()
+                  if w > 0:
+                      time.sleep(w)
+                  if what == "delete":
+                      c, _, _ = api("DELETE", "/api/user/" + nm)
+                      return nm, what, c, None
+                  c, o = uput(nm, {"expire": int(time.time()) + DAY})
+                  return nm, what, c, o.get("status")
+
+              t_b = time.time()
+              out = barrage(plan, act)
+              if delay_ms:
+                  db_delay(0)
+              time.sleep(35)
+              rc, rows, err = mysql("SELECT username, status, UNIX_TIMESTAMP(expire) FROM users WHERE username LIKE 'tp-fx%d-%%'" % r)
+              now_ts = time.time()
+              classes = Counter()
+              lost = []
+              for u, status, ex in rows:
+                  future = ex not in ("NULL", "") and float(ex) > now_ts
+                  classes["%s/%s" % (status, "future" if future else "past")] += 1
+                  if status == "expired" and future:
+                      lost.append(u)
+              stale = sum(1 for line in panel_log_since(t_b - 5).splitlines() if "StaleDataError" in line)
+              return {
+                  "job_slot": iso(slot),
+                  "phase_seen": iso(seen),
+                  "users": n,
+                  "late_creation": late,
+                  "create_http": dict(Counter(codes)),
+                  "put_http": dict(Counter(c for _, w, c, _ in out if w == "extend")),
+                  "put_status_returned": dict(Counter(s for _, w, _, s in out if w == "extend")),
+                  "delete_http": dict(Counter(c for _, w, c, _ in out if w == "delete")),
+                  "final": dict(classes),
+                  "admin_edit_overwritten": len(lost),
+                  "overwritten_sample": lost[:3],
+                  "stale_data_error_lines": stale,
+                  "db_delay_ms": delay_ms,
+              }
+
+
+          def f3_round_limit(r, n, delay_ms):
+              seen = f3_phase("limit")
+              if seen is None:
+                  return {"error": "usage tick phase not seen"}
+              slot = next_slot(seen, 75)
+              names = ["tp-fl%d-%03d" % (r, i) for i in range(n)]
+              res = parallel(lambda nm: ucreate(nm, status="active", data_limit=MB), names, 24)
+              ids = {nm: vless_id(o) for nm, (c, o) in zip(names, res)}
+              cname = "fl%d" % r
+              ports = multi_client(cname, [(nm, ("a", "xhttp")) for nm in names], ids)
+              w = (slot - 22) - time.time()
+              late = w < 0
+              if w > 0:
+                  time.sleep(w)
+              sizes = parallel(lambda nm: curl(ports[nm], burl("b2m"), 20)[1], names, 40)
+              client_down(cname)
+              if delay_ms:
+                  db_delay(delay_ms)
+              plan = [(slot - 0.1 + 3.0 * i / n, nm) for i, nm in enumerate(names)]
+
+              def act(item):
+                  when, nm = item
+                  wt = when - time.time()
+                  if wt > 0:
+                      time.sleep(wt)
+                  c, o = uput(nm, {"data_limit": 100 * MB})
+                  return nm, c, o.get("status")
+
+              out = barrage(plan, act)
+              if delay_ms:
+                  db_delay(0)
+              time.sleep(35)
+              rc, rows, err = mysql("SELECT username, status, IFNULL(data_limit, 0), used_traffic FROM users WHERE username LIKE 'tp-fl%d-%%'" % r)
+              classes = Counter()
+              lost = []
+              for u, status, lim, used in rows:
+                  big = int(lim) > int(used)
+                  classes["%s/%s" % (status, "raised" if big else "low")] += 1
+                  if status == "limited" and big:
+                      lost.append(u)
+              return {
+                  "tick_slot": iso(slot),
+                  "phase_seen": iso(seen),
+                  "users": n,
+                  "late_traffic": late,
+                  "downloaded_ok": sum(1 for s in sizes if s == 2 * MB),
+                  "create_http": dict(Counter(c for c, _ in res)),
+                  "put_http": dict(Counter(c for _, c, _ in out)),
+                  "put_status_returned": dict(Counter(s for _, _, s in out)),
+                  "final": dict(classes),
+                  "admin_edit_overwritten": len(lost),
+                  "overwritten_sample": lost[:3],
+                  "db_delay_ms": delay_ms,
+              }
+
+
+          @guard
+          def cmd_f3():
+              rounds = []
+              for r, dms in ((0, 0), (1, 0), (2, 3)):
+                  res = f3_round_expire(r, 300, dms)
+                  log("F3 expire round", r, json.dumps(res)[:1500])
+                  rounds.append(res)
+              lost = sum(x.get("admin_edit_overwritten", 0) for x in rounds)
+              record("f3.expire", lost == 0 and all("error" not in x for x in rounds), overwritten_total=lost, rounds=rounds)
+              rounds = []
+              for r, dms in ((0, 0), (1, 3)):
+                  res = f3_round_limit(r, 120, dms)
+                  log("F3 limit round", r, json.dumps(res)[:1500])
+                  rounds.append(res)
+              lost = sum(x.get("admin_edit_overwritten", 0) for x in rounds)
+              record("f3.limit", lost == 0 and all("error" not in x for x in rounds), overwritten_total=lost, rounds=rounds)
+
+
+          def slow_mode(mode):
+              st = load()
+              nb = st["node_ids"]["b"]
+              t_start = time.time()
+              s = Sampler(0.5)
+              s.start()
+              if mode == "pause":
+                  rc, out, err = run(["docker", "pause", "tp-node-b"])
+              else:
+                  rc, out, err = netem("tp-node-b", "delay 400ms 100ms loss 25%")
+              log("degrade", mode, "rc", rc, mask(err)[-200:])
+              names = ["tp-slow-%s-%02d" % (mode, i) for i in range(20)]
+              created = parallel(lambda n: ucreate(n, status="active", data_limit=0)[0], names, 5)
+              pn = "tp-slowp-" + mode
+              c, o = ucreate(pn, status="active", data_limit=0)
+              t_p = time.time()
+              ports = multi_client("slowp-" + mode, [(pn, ("a", "xhttp"))], {pn: vless_id(o)})
+              at, conf = measure([ports[pn]], want_fail=False, limit=40)
+              node_a_seconds = round(time.time() - t_p, 2)
+              client_down("slowp-" + mode)
+              w = t_start + 20 - time.time()
+              if w > 0:
+                  time.sleep(w)
+              deleted = parallel(lambda n: api("DELETE", "/api/user/" + n)[0], names[10:], 5)
+              t_a = time.monotonic()
+              a_sync = {}
+              while time.monotonic() - t_a < 60:
+                  a_sync = compare_node("a")
+                  if a_sync.get("ok"):
+                      break
+                  time.sleep(3)
+              a_sync["seconds"] = round(time.monotonic() - t_a, 1)
+              timeline = []
+              while time.time() - t_start < 70:
+                  c, o, _ = api("GET", "/api/node/%d" % nb)
+                  stt = (o or {}).get("status")
+                  if not timeline or timeline[-1][1] != stt:
+                      timeline.append([round(time.time() - t_start, 1), stt])
+                  time.sleep(2)
+              t_fix = time.time()
+              if mode == "pause":
+                  run(["docker", "unpause", "tp-node-b"])
+              else:
+                  netem("tp-node-b", "")
+              s.halt.set()
+              s.join(40)
+              lat = s.summary()
+              ok_b, t_b, ob = node_wait(nb, 240)
+              conv = wait_converge("b", 240)
+              record("slow.%s.api" % mode, lat["p95"] is not None and lat["p95"] < 2.0 and (lat["max"] or 0) < 10 and set(lat["codes"]) == {"200"}, **lat)
+              record("slow.%s.node_a" % mode, conf == 3 and bool(a_sync.get("ok")), probe_works_after=node_a_seconds, first_success=at, confirm=conf, node_a_list=a_sync, create_http=dict(Counter(created)), delete_http=dict(Counter(deleted)))
+              record("slow.%s.converge" % mode, ok_b and bool(conv.get("ok")), node_b_status_timeline=timeline, degraded_seconds=round(t_fix - t_start, 1), node_b_connected_after_fix=t_b, convergence=conv)
+
+
+          @guard
+          def cmd_slow():
+              base = sorted(api("GET", "/api/system")[2] for _ in range(20))
+              record("slow.baseline", None, p50=quant(base, 0.5), p95=quant(base, 0.95), max=round(base[-1], 3))
+              for mode in ("pause", "netem"):
+                  try:
+                      slow_mode(mode)
+                  finally:
+                      run(["docker", "unpause", "tp-node-b"])
+                      netem("tp-node-b", "")
+
+
+          @guard
+          def cmd_endhang():
+              st = load()
+              nb = st["node_ids"]["b"]
+              rc, rows, _ = mysql("SELECT COUNT(*) FROM users WHERE status IN ('active','on_hold')")
+              have = int(rows[0][0]) if rows else 0
+              extra = ["tp-eh-%04d" % i for i in range(max(0, 1500 - have))]
+              codes = parallel(lambda n: ucreate(n, status="active", data_limit=0)[0], extra, 24)
+              rc, rows, _ = mysql("SELECT id FROM users WHERE status = 'active' AND username LIKE 'tp-%' ORDER BY id")
+              ids = [int(r[0]) for r in rows]
+              trials = []
+              for d in (0.0, 0.3, 0.8):
+                  t0 = time.time()
+                  box = {}
+                  th = threading.Thread(target=lambda: box.update(r=api("POST", "/api/users/bulk/disable", {"ids": ids}, timeout=150)))
+                  th.start()
+                  time.sleep(d)
+                  k = netem("tp-node-b", "loss 100%")
+                  t_kill = time.time()
+                  th.join(160)
+                  s = Sampler(1.0)
+                  s.start()
+                  timeline = []
+                  first_change = None
+                  while time.time() - t_kill < 60:
+                      c, o, _ = api("GET", "/api/node/%d" % nb)
+                      stt = (o or {}).get("status")
+                      if not timeline or timeline[-1][1] != stt:
+                          timeline.append([round(time.time() - t_kill, 1), stt])
+                      if stt != "connected" and first_change is None:
+                          first_change = round(time.time() - t_kill, 1)
+                      time.sleep(1)
+                  text = panel_log_since(t0 - 1)
+                  hits = [line for line in text.splitlines() if re.search(r"(?i)(sync|stream|timeout|timed out|deadline|cancel|failed)", line) and re.search(r"(?i)node", line)]
+                  netem("tp-node-b", "")
+                  t_fix = time.time()
+                  s.halt.set()
+                  s.join(30)
+                  c_en, _, _ = api("POST", "/api/users/bulk/enable", {"ids": ids}, timeout=150)
+                  okb, tb, _ = node_wait(nb, 240)
+                  conv = wait_converge("b", 300)
+                  resp = box.get("r") or (0, None, 0)
+                  trials.append({
+                      "kill_after_request_s": d,
+                      "bulk_disable_http": resp[0],
+                      "bulk_disable_seconds": round(resp[2], 2),
+                      "netem_rc": k[0],
+                      "node_b_timeline": timeline,
+                      "first_non_connected_s": first_change,
+                      "panel_node_lines": len(hits),
+                      "panel_node_sample": [mask(line)[:220] for line in hits[:6]],
+                      "api_during": s.summary(),
+                      "bulk_enable_http": c_en,
+                      "node_b_connected_after_fix_s": tb,
+                      "converged": bool(conv.get("ok")),
+                      "convergence": conv,
+                      "fixed_at_s": round(t_fix - t_kill, 1),
+                  })
+                  log("endhang trial", json.dumps(trials[-1])[:1500])
+              record("endhang.converged", all(t["converged"] for t in trials), users=len(ids), extra_created=dict(Counter(codes)), trials=trials)
+
+
+          @guard
+          def cmd_dashboard():
+              chrome = None
+              for c in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+                  if run(["sh", "-c", "command -v " + c])[0] == 0:
+                      chrome = c
+                      break
+              rc, out, err = run([chrome or "google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--virtual-time-budget=20000", "--dump-dom", BASE + "/dashboard/"], timeout=180)
+              pw_inputs = out.count('type="password"')
+              nf = "page not found" in out.lower()
+              record("ui.render", rc == 0 and pw_inputs >= 1 and not nf, browser=chrome, rc=rc, bytes=len(out), password_inputs=pw_inputs, not_found=nf, version=run([chrome or "google-chrome", "--version"])[1].strip())
+              c, dt = login("owner", "tpowner")
+              record("ui.login", c == 200, http=c, seconds=dt)
+              sweep = {}
+              for p in ("/api/admin", "/api/admins", "/api/system", "/api/nodes", "/api/hosts"):
+                  code, o, dt = api("GET", p)
+                  sweep[p] = [code, round(dt, 3)]
+              record("ui.sweep", all(v[0] == 200 for v in sweep.values()), **sweep)
+              start = urllib.parse.quote(iso(time.time() - 3600))
+              code, o, dt = api("GET", "/api/users/usage?start=%s" % start, timeout=120)
+              record("ui.users_usage", code == 200, http=code, seconds=round(dt, 3), start=iso(time.time() - 3600), body_keys=sorted(o.keys())[:6] if isinstance(o, dict) else type(o).__name__)
+
+
+          @guard
+          def cmd_resetall():
+              legacy = load().get("legacy") or []
+              n = legacy[4]
+              c, pre = uget(n)
+              t_f = time.time()
+              cr, o, _ = api("POST", "/api/users/reset", timeout=180)
+              c, post = uget(n)
+              e = epoch(post.get("expire"))
+              ok = cr == 200 and post.get("status") == "active" and e is not None and abs(e - DAY - t_f) <= 15 and post.get("on_hold_expire_duration") is None
+              record("free.reset_all", ok, user=n, http=cr, before=ustate(pre), after=ustate(post), start_minus_action=round(e - DAY - t_f, 1) if e else None)
+              nodes = nodes_wait_all(240)
+              record("free.reset_all.nodes", all(v["connected"] for v in nodes.values()), nodes=nodes)
+
+
+          def cmd_logs():
+              os.makedirs(os.path.join(LOGS, "masked"), exist_ok=True)
+              if run(["docker", "inspect", "tp-panel"])[0] == 0:
+                  save_panel_log("panel-phase2-target")
+              out = {}
+              tb_total = 0
+              for f in sorted(glob.glob(os.path.join(LOGS, "panel-*.log"))):
+                  with open(f, errors="replace") as fh:
+                      text = fh.read()
+                  lines = text.splitlines()
+                  lv = Counter()
+                  pats = Counter()
+                  for line in lines:
+                      clean = ANSI.sub("", line)
+                      m = re.match(r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL):", clean)
+                      if m:
+                          lv[m.group(1)] += 1
+                          if m.group(1) in ("ERROR", "CRITICAL", "WARNING"):
+                              t = re.sub(r"^\S+\s+\S+ \S+ - ", "", clean.strip())
+                              pats["%s %s" % (m.group(1), re.sub(r"\d+", "<n>", mask(t))[:170])] += 1
+                  tb = text.count("Traceback")
+                  tb_total += tb
+                  name = os.path.basename(f)
+                  out[name] = {"lines": len(lines), "levels": dict(lv), "traceback": tb, "top": pats.most_common(10)}
+                  with open(os.path.join(LOGS, "masked", name), "w") as fh:
+                      fh.write(mask(text))
+              for x in NODES:
+                  rc, o, e = run(["docker", "logs", "tp-node-" + x], timeout=120)
+                  text = o + e
+                  errs = [line for line in text.splitlines() if re.search(r"(?i)\b(error|panic|fatal)\b", line)]
+                  pats = Counter(re.sub(r"\d+", "<n>", mask(line))[:170] for line in errs)
+                  out["node-" + x] = {"lines": len(text.splitlines()), "error_like": len(errs), "top": pats.most_common(8)}
+                  with open(os.path.join(LOGS, "masked", "node-%s.log" % x), "w") as fh:
+                      fh.write(mask(text))
+              rc, o, e = run(["docker", "logs", "tp-mysql"], timeout=60)
+              my = [line for line in (o + e).splitlines() if "[ERROR]" in line]
+              out["mysql"] = {"errors": len(my), "top": Counter(re.sub(r"\d+", "<n>", mask(line))[:170] for line in my).most_common(5)}
+              record("logs.summary", None, **out)
+              record("logs.traceback", tb_total == 0, tracebacks=tb_total)
+              return 0
+
+
+          EXPECT = {}
+          for _cid in ("base.stack", "base.blob", "base.nodes", "base.traffic", "legacy.rows", "swap.alembic", "swap.nodes", "bill.swap", "bill.a.xhttp", "bill.a.reality", "bill.b.xhttp", "bill.b.reality", "bill.restart", "f4.setup", "oh.first", "en.put.precondition", "en.disabled.precondition", "en.bulk.precondition", "np.renewed", "free.reset_all.nodes", "cc.usage", "cc.no5xx", "cc.deadlock", "cc.nodes", "endhang.converged", "ui.render", "ui.login", "ui.sweep", "ui.users_usage", "api.no5xx"):
+              EXPECT[_cid] = ("green", "green")
+          for _x in ("a", "b"):
+              for _k in ("disable", "enable", "limit", "unlimit", "stream_disable", "stream_tick"):
+                  EXPECT["cut.%s.%s" % (_x, _k)] = ("green", "green")
+          for _m in ("pause", "netem"):
+              for _k in ("api", "node_a", "converge"):
+                  EXPECT["slow.%s.%s" % (_m, _k)] = ("green", "green")
+          for _cid in ("oh.tick.started", "oh.tick.raise", "f4.reseller", "en.put.started", "en.put.raise", "en.disabled.started", "en.disabled.raise", "en.bulk.started", "en.bulk.raise", "free.put", "free.bulk_limit", "free.reset", "free.bulk_reset", "free.reset_all", "f3.expire", "f3.limit"):
+              EXPECT[_cid] = ("red", "green")
+          EXPECT["logs.traceback"] = ("any", "green")
+
+
+          def read_results(path):
+              rows = []
+              if os.path.exists(path):
+                  with open(path) as f:
+                      for line in f:
+                          if line.strip():
+                              rows.append(json.loads(line))
+              return rows
+
+
+          def word(ok):
+              return {True: "green", False: "red", None: "info"}[ok]
+
+
+          def cmd_verdict():
+              rows = read_results(RESULTS)
+              total = sum(int(r["data"].get("http5xx") or 0) for r in rows if r["id"].startswith("calls."))
+              record("api.no5xx", total == 0, http5xx_total=total, per_step={r["id"]: r["data"].get("http5xx") for r in rows if r["id"].startswith("calls.")})
+              rows = read_results(RESULTS)
+              last = {r["id"]: r for r in rows}
+              idx = 0 if LANE == "control" else 1
+              table = []
+              bad = 0
+              for cid, exp in EXPECT.items():
+                  want = exp[idx]
+                  r = last.get(cid)
+                  got = "missing" if r is None else word(r["ok"])
+                  match = r is not None and (want == "any" or got == want)
+                  bad += 0 if match else 1
+                  table.append((cid, want, got, "ok" if match else "MISMATCH"))
+              for r in rows:
+                  if r["id"].startswith("error.") or r["id"].startswith("fatal."):
+                      table.append((r["id"], "-", "error", "MISMATCH"))
+                      bad += 1
+              print("%-28s %-8s %-8s %s" % ("check", "expect", "observed", "verdict"))
+              for row in table:
+                  print("%-28s %-8s %-8s %s" % row)
+              summ = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summ:
+                  with open(summ, "a") as f:
+                      f.write("## %s lane: %d mismatches\n\n| check | expect | observed | verdict |\n|---|---|---|---|\n" % (LANE, bad))
+                      for row in table:
+                          f.write("| %s | %s | %s | %s |\n" % row)
+              print("VERDICT", LANE, "mismatches", bad)
+              return 1 if bad else 0
+
+
+          def key_numbers(r):
+              d = r.get("data") or {}
+              keep = {}
+              for k in ("ratio", "delta", "downloaded", "seconds_to_fail", "seconds_to_work", "stop_after", "start_minus_traffic", "start_minus_enable", "start_minus_action", "expire_minus_put2", "overwritten_total", "p95", "max", "http5xx", "http5xx_total", "tracebacks", "deadlock_lines", "state", "after", "put2"):
+                  if k in d:
+                      v = d[k]
+                      if isinstance(v, dict) and k in ("state", "after", "put2"):
+                          v = {kk: v.get(kk) for kk in ("status", "expire", "ohd")}
+                      keep[k] = v
+              return json.dumps(keep, default=str)[:300]
+
+
+          def cmd_compare(dir_control, dir_candidate):
+              lanes = {"control": read_results(os.path.join(dir_control, "results.jsonl")), "candidate": read_results(os.path.join(dir_candidate, "results.jsonl"))}
+              last = {ln: {r["id"]: r for r in rows} for ln, rows in lanes.items()}
+              out = ["| check | expect control | control | expect candidate | candidate | candidate numbers |", "|---|---|---|---|---|---|"]
+              for cid, (ec, en) in EXPECT.items():
+                  rc_, rn = last["control"].get(cid), last["candidate"].get(cid)
+                  out.append("| %s | %s | %s | %s | %s | %s |" % (cid, ec, word(rc_["ok"]) if rc_ else "missing", en, word(rn["ok"]) if rn else "missing", key_numbers(rn).replace("|", "/") if rn else ""))
+              text = "\n".join(out)
+              print(text)
+              summ = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summ:
+                  with open(summ, "a") as f:
+                      f.write("## Control and candidate side by side\n\n" + text + "\n")
+              return 0
+
+
+          COMMANDS = {
+              "images": fatal(cmd_images),
+              "stack": fatal(cmd_stack),
+              "blob": fatal(cmd_blob),
+              "nodes": fatal(cmd_nodes),
+              "legacy": cmd_legacy,
+              "swap": cmd_swap,
+              "billing": cmd_billing,
+              "onhold": cmd_onhold,
+              "cut": cmd_cut,
+              "concurrency": cmd_concurrency,
+              "f3": cmd_f3,
+              "slow": cmd_slow,
+              "endhang": cmd_endhang,
+              "dashboard": cmd_dashboard,
+              "resetall": cmd_resetall,
+              "logs": cmd_logs,
+              "verdict": cmd_verdict,
+              "compare": cmd_compare,
+          }
+
+
+          if __name__ == "__main__":
+              sys.exit(COMMANDS[sys.argv[1]](*sys.argv[2:]) or 0)
+          EOF
+          python3 -m py_compile "$RUNNER_TEMP/tp/tp.py"
+          sha256sum "$RUNNER_TEMP/tp/tp.py"
+          echo "TP=$RUNNER_TEMP/tp/tp.py" >> "$GITHUB_ENV"
+          cat "$IMAGES_FILE"
+
+      - name: Runner
+        run: |
+          uname -a
+          nproc
+          free -m
+          df -h /
+          docker version --format 'docker {{.Server.Version}}'
+          python3 --version
+          google-chrome --version || true
+
+      - name: "Images"
+        run: python3 "$TP" images
+
+      - name: "Stack: MySQL 9.7.2, control panel, owner"
+        run: python3 "$TP" stack
+
+      - name: "Local download server"
+        run: python3 "$TP" blob
+
+      - name: "Nodes, core, hosts and group"
+        run: python3 "$TP" nodes
+
+      - name: "Legacy limited holds on the control image"
+        run: python3 "$TP" legacy
+
+      - name: "Swap to the lane image during traffic"
+        run: python3 "$TP" swap
+
+      - name: "Billing and a restart during traffic"
+        run: python3 "$TP" billing
+
+      - name: "On-hold, reseller cap, enable paths, freeing, next plan"
+        run: python3 "$TP" onhold
+
+      - name: "Traffic cut on the nodes"
+        run: python3 "$TP" cut
+
+      - name: "Concurrency with traffic"
+        run: python3 "$TP" concurrency
+
+      - name: "F3 job and admin edit interleaving"
+        run: python3 "$TP" f3
+
+      - name: "Slow and paused node"
+        run: python3 "$TP" slow
+
+      - name: "Dead path during a large user sync"
+        run: python3 "$TP" endhang
+
+      - name: "Dashboard and API sweep"
+        run: python3 "$TP" dashboard
+
+      - name: "Reset all usage"
+        run: python3 "$TP" resetall
+
+      - name: Logs
+        if: always()
+        run: python3 "$TP" logs
+
+      - name: Verdict
+        if: always()
+        run: python3 "$TP" verdict
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tp-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/tp/results.jsonl
+            ${{ runner.temp }}/tp/tp.py
+            ${{ runner.temp }}/tp/logs/masked/
+          retention-days: 5
+
+  compare:
+    needs: lane
+    if: always()
+    runs-on: ubuntu-24.04
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - name: Control results
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: tp-control
+          path: control
+
+      - name: Candidate results
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: tp-candidate
+          path: candidate
+
+      - name: Side by side
+        run: |
+          if [ -f control/tp.py ]; then h=control/tp.py; else h=candidate/tp.py; fi
+          python3 "$h" compare control candidate
