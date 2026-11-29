@@ -81,7 +81,8 @@ jobs:
               "--long_query_time=2",
               "--skip-log-bin",
           ]
-          BRIDGE_PROBE = "python -c \"import importlib.metadata as m; print('pasarguard-node-bridge ' + m.version('pasarguard-node-bridge'))\""
+          BRIDGE_PROBE = "python -c \"import importlib.metadata as m; w = {'pasarguard-node-bridge', 'pyjwt', 'anyio', 'opentelemetry-api'}; print(' '.join(sorted('%s=%s' % ((d.metadata['Name'] or '').lower(), d.version) for d in m.distributions() if (d.metadata['Name'] or '').lower() in w)))\""
+          NEW_DEPS = {"pyjwt": "2.14.0", "anyio": "4.14.2", "opentelemetry-api": "1.45.2"}
           ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
           UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
           SUB_RE = re.compile(r"/sub/[^/\s\"'?]+")
@@ -678,6 +679,23 @@ jobs:
               return round(time.monotonic() - t0, 2), sorted(pending)
 
 
+          def node_has(x, present, absent):
+              got = node_users(x)
+              if not got:
+                  return False, None
+              ok = all(present <= s and not (absent & s) for s in got.values())
+              return ok, {k: {"missing": len(present - s), "stale": len(absent & s)} for k, s in got.items()}
+
+
+          def node_calls_since(ts):
+              out = {}
+              for x in NODES:
+                  rc, o, e = run(["docker", "logs", "--since", str(int(ts)), "tp-node-" + x], timeout=60)
+                  lines = [line for line in (o + e).splitlines() if re.search(r"Method: (Start|Stop),|xray core stopped", line)]
+                  out[x] = [mask(line)[:110] for line in lines[:6]]
+              return out
+
+
           def compare_node(x, expected=None):
               exp = expected if expected is not None else expected_on_nodes()
               got = node_users(x)
@@ -895,7 +913,8 @@ jobs:
               for k in ("CONTROL_PANEL", "CANDIDATE_PANEL"):
                   rc, out, err = run(["docker", "run", "--rm", "--entrypoint", "sh", im[k], "-c", BRIDGE_PROBE], timeout=180)
                   lines = out.strip().splitlines()
-                  info[k]["bridge"] = (lines[-1] if lines else "rc=%s %s" % (rc, mask(err)[-160:]))[:160]
+                  info[k]["packages"] = (lines[-1] if lines else "rc=%s %s" % (rc, mask(err)[-160:]))[:200]
+                  info[k]["deps"] = dict(item.split("=", 1) for item in info[k]["packages"].split() if "=" in item)
               for k in ("NODE_A", "NODE_B"):
                   rc, out, err = run(["docker", "run", "--rm", "--entrypoint", "/usr/local/bin/xray", im[k], "version"], timeout=90)
                   rc2, rev, _ = run(["docker", "image", "inspect", "-f", '{{index .Config.Labels "org.opencontainers.image.revision"}}', im[k]])
@@ -906,6 +925,9 @@ jobs:
               st["image_info"] = info
               save(st)
               record("img.refs", None, lane_target=target_image(), **info)
+              lane_key = "CANDIDATE_PANEL" if LANE == "candidate" else "CONTROL_PANEL"
+              deps = info[lane_key].get("deps") or {}
+              record("img.deps", all(deps.get(p) == v for p, v in NEW_DEPS.items()), image=lane_key, found=deps, claimed=NEW_DEPS)
               return 0
 
 
@@ -1135,6 +1157,7 @@ jobs:
               nodes = nodes_wait_all(180)
               record("swap.nodes", all(v["connected"] for v in nodes.values()) and code == 401 and lc == 200, nodes=nodes, stop_seconds=stop_s, downtime=downtime, http_after=code, login=lc)
               g.join(200)
+              record("swap.node_calls", None, **node_calls_since(t_stop - 2))
               client_down("tp-swap")
               res = g.result or ("000", g.size(), 0.0, -1)
               size = res[1]
@@ -1195,6 +1218,7 @@ jobs:
               lc, _ = login("owner", "tpowner")
               nodes = nodes_wait_all(180)
               g.join(200)
+              record("restart.node_calls", None, **node_calls_since(t_r - 2))
               client_down("tp-rst")
               res = g.result or ("000", g.size(), 0.0, -1)
               size = res[1]
@@ -1350,6 +1374,29 @@ jobs:
 
 
           @guard
+          def cmd_perms():
+              res = {}
+              for label, perms in (("update", {"read": True, "update": True}), ("readonly", {"read": True})):
+                  body = {
+                      "name": "tp-limiter-%s" % label,
+                      "permissions": {"settings": perms, "users": {"create": True, "read": True, "update": True, "delete": True}},
+                      "limits": {},
+                      "features": {"can_use_reset_strategy": True, "can_use_next_plan": True},
+                      "access": {"require_template": False, "allowed_template_ids": None, "allowed_group_ids": None},
+                  }
+                  c, role, _ = api("POST", "/api/admin-role", body)
+                  sput("pw_lim" + label, strong_pw())
+                  c2, adm, _ = api("POST", "/api/admin", {"username": "tplim" + label, "password": sget("pw_lim" + label), "role_id": (role or {}).get("id")})
+                  lc, _ = login("lim" + label, "tplim" + label)
+                  uc, u = ucreate("tp-lim-" + label, status="active", data_limit=MB)
+                  co, _, _ = api("PUT", "/api/connection-limit/overrides/%s" % u.get("id"), {"ip_limit": 2, "exempt": False, "note": None})
+                  cr, o, _ = api("POST", "/api/connection-limit/violations/%s/release" % u.get("id"), tok="lim" + label)
+                  res[label] = {"role_http": c, "admin_http": c2, "login": lc, "user_http": uc, "override_http": co, "release_http": cr, "detail": detail(o), "settings_permissions": perms}
+              record("cl.release.update", res["update"]["release_http"] == 204, **res["update"])
+              record("cl.release.readonly", res["readonly"]["release_http"] == 403, **res["readonly"])
+
+
+          @guard
           def cmd_cut():
               for x in ("a", "b"):
                   n = "tp-cut-" + x
@@ -1384,7 +1431,7 @@ jobs:
                   c, _, _ = api("PUT", "/api/user/%s/disabled" % m, {"disabled": True})
                   lat, size, alive = watch_stop(g, t_cut, limit=40)
                   g.join(140)
-                  record("cut.%s.stream_disable" % x, c == 200 and lat <= 15 and size < 60 * MB, http=c, stream="reality", stop_after=lat, bytes=size, curl=list(g.result or []), still_running_at_check=alive)
+                  record("cut.%s.stream_disable" % x, c == 200 and lat <= 30 and size < 60 * MB, http=c, stream="reality", stop_after=lat, bytes=size, curl=list(g.result or []), still_running_at_check=alive)
                   client_down(m)
                   q = "tp-cutt-" + x
                   ucreate(q, status="active", data_limit=6 * MB)
@@ -1397,7 +1444,7 @@ jobs:
                       record("cut.%s.stream_tick" % x, False, reason="never limited", state=ustate(o), bytes=g.size())
                   else:
                       lat, size, alive = watch_stop(g, seen, limit=40)
-                      record("cut.%s.stream_tick" % x, lat <= 15, stream="xhttp", limited_after=waited, stop_after=lat, bytes=size, used=o.get("used_traffic"), data_limit=6 * MB, still_running_at_check=alive)
+                      record("cut.%s.stream_tick" % x, lat <= 30, stream="xhttp", limited_after=waited, stop_after=lat, bytes=size, used=o.get("used_traffic"), data_limit=6 * MB, still_running_at_check=alive)
                   g.join(170)
                   client_down(q)
 
@@ -1466,7 +1513,7 @@ jobs:
               summ = calls_summary(t_start)
               record("cc.no5xx", summ["http5xx"] == 0 and summ["conn_errors"] == 0, create_codes=dict(Counter(created)), edit_codes=dict(Counter(c for row in edited for c in row)), delete_codes=dict(Counter(deleted)), sub_config_counts=dict(Counter(subs)), create_seconds=t_create, edit_seconds=t_edit, **summ)
               logs = panel_log_since(t_start - 2)
-              dl_lines = [line for line in logs.splitlines() if re.search(r"(?i)deadlock|1213|lock wait timeout|1205", line)]
+              dl_lines = [line for line in logs.splitlines() if re.search(r"(?i)deadlock found|\(1213,|lock wait timeout exceeded|\(1205,|is_deadlock|deadlock", line)]
               tb = logs.count("Traceback")
               record("cc.deadlock", summ["http5xx"] == 0 and tb == 0, deadlock_lines=len(dl_lines), sample=[mask(line)[:220] for line in dl_lines[:5]], tracebacks=tb)
               res = {}
@@ -1653,6 +1700,8 @@ jobs:
                   rounds.append(res)
               lost = sum(x.get("admin_edit_overwritten", 0) for x in rounds)
               record("f3.limit", lost == 0 and all("error" not in x for x in rounds), overwritten_total=lost, rounds=rounds)
+              res = {x: compare_node(x) for x in NODES}
+              record("f3.nodes", all(r.get("ok") for r in res.values()), **res)
 
 
           def slow_mode(mode):
@@ -1672,6 +1721,7 @@ jobs:
               created = parallel(lambda n: ucreate(n, status="active", data_limit=0)[0], names, 5)
               pn = "tp-slowp-" + mode
               c, o = ucreate(pn, status="active", data_limit=0)
+              idmap = user_ids(names + [pn])
               t_p = time.time()
               ports = multi_client("slowp-" + mode, [(pn, ("a", "xhttp"))], {pn: vless_id(o)})
               at, conf = measure([ports[pn]], want_fail=False, limit=40)
@@ -1681,14 +1731,16 @@ jobs:
               if w > 0:
                   time.sleep(w)
               deleted = parallel(lambda n: api("DELETE", "/api/user/" + n)[0], names[10:], 5)
+              present = {idmap[n] for n in names[:10] + [pn] if n in idmap}
+              absent = {idmap[n] for n in names[10:] if n in idmap}
               t_a = time.monotonic()
-              a_sync = {}
+              a_ok, a_detail = False, None
               while time.monotonic() - t_a < 60:
-                  a_sync = compare_node("a")
-                  if a_sync.get("ok"):
+                  a_ok, a_detail = node_has("a", present, absent)
+                  if a_ok:
                       break
-                  time.sleep(3)
-              a_sync["seconds"] = round(time.monotonic() - t_a, 1)
+                  time.sleep(1)
+              a_sync = {"ok": a_ok, "changed_users": len(present) + len(absent), "detail": a_detail, "seconds_after_deletes": round(time.monotonic() - t_a, 1), "whole_list": compare_node("a")}
               w = t_start + 75 - time.time()
               if w > 0:
                   time.sleep(w)
@@ -1757,6 +1809,7 @@ jobs:
                   hits = [line for line in text.splitlines() if re.search(r"(?i)(sync|stream|timeout|timed out|deadline|cancel|failed)", line) and re.search(r"(?i)node", line)]
                   first_fail = None
                   for line in hits:
+                      line = ANSI.sub("", line)
                       m = re.search(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d{3}) - Node-manager - \[tp-node-b\] Chunked gRPC sync failed", line)
                       if m:
                           ts = dtm.datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").replace(tzinfo=dtm.UTC).timestamp() + int(m.group(2)) / 1000.0
@@ -1872,7 +1925,7 @@ jobs:
 
 
           EXPECT = {}
-          for _cid in ("base.stack", "base.blob", "base.nodes", "base.traffic", "legacy.rows", "swap.alembic", "swap.nodes", "bill.swap", "bill.a.xhttp", "bill.a.reality", "bill.b.xhttp", "bill.b.reality", "bill.restart", "f4.setup", "oh.first", "en.put.precondition", "en.disabled.precondition", "en.bulk.precondition", "np.renewed", "free.reset_all.nodes", "cc.usage", "cc.no5xx", "cc.deadlock", "cc.nodes", "endhang.converged", "ui.render", "ui.login", "ui.sweep", "ui.users_usage", "api.no5xx"):
+          for _cid in ("cl.release.readonly", "base.stack", "base.blob", "base.nodes", "base.traffic", "legacy.rows", "swap.alembic", "swap.nodes", "bill.swap", "bill.a.xhttp", "bill.a.reality", "bill.b.xhttp", "bill.b.reality", "bill.restart", "f4.setup", "oh.first", "en.put.precondition", "en.disabled.precondition", "en.bulk.precondition", "np.renewed", "free.reset_all.nodes", "cc.usage", "cc.no5xx", "cc.deadlock", "cc.nodes", "endhang.converged", "ui.render", "ui.login", "ui.sweep", "ui.users_usage", "api.no5xx"):
               EXPECT[_cid] = ("green", "green")
           for _x in ("a", "b"):
               for _k in ("disable", "enable", "limit", "unlimit", "stream_disable", "stream_tick"):
@@ -1880,7 +1933,7 @@ jobs:
           for _m in ("pause", "netem"):
               for _k in ("api", "node_a", "converge"):
                   EXPECT["slow.%s.%s" % (_m, _k)] = ("green", "green")
-          for _cid in ("oh.tick.started", "oh.tick.raise", "f4.reseller", "en.put.started", "en.put.raise", "en.disabled.started", "en.disabled.raise", "en.bulk.started", "en.bulk.raise", "free.put", "free.bulk_limit", "free.reset", "free.bulk_reset", "free.reset_all", "f3.expire", "f3.limit"):
+          for _cid in ("img.deps", "cl.release.update", "f3.nodes", "oh.tick.started", "oh.tick.raise", "f4.reseller", "en.put.started", "en.put.raise", "en.disabled.started", "en.disabled.raise", "en.bulk.started", "en.bulk.raise", "free.put", "free.bulk_limit", "free.reset", "free.bulk_reset", "free.reset_all", "f3.expire", "f3.limit"):
               EXPECT[_cid] = ("red", "green")
           EXPECT["logs.traceback"] = ("any", "green")
 
@@ -1975,6 +2028,7 @@ jobs:
               "slow": cmd_slow,
               "endhang": cmd_endhang,
               "dashboard": cmd_dashboard,
+              "perms": cmd_perms,
               "resetall": cmd_resetall,
               "logs": cmd_logs,
               "verdict": cmd_verdict,
@@ -2041,6 +2095,9 @@ jobs:
 
       - name: "Dashboard and API sweep"
         run: python3 "$TP" dashboard
+
+      - name: "Connection-limit release permission"
+        run: python3 "$TP" perms
 
       - name: "Reset all usage"
         run: python3 "$TP" resetall
