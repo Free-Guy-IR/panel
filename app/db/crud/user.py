@@ -1387,6 +1387,8 @@ async def modify_user(
     Returns:
         User: Updated user object.
     """
+    from app.fork.jobs.usage_limits import plan_never_started, start_on_hold_plans
+
     remove_usage_reminder = False
     remove_expiration_reminder = False
 
@@ -1398,9 +1400,13 @@ async def modify_user(
 
     await refresh_user_state_for_update(db, db_user, MODIFY_STATUS_KEYS)
 
+    status_once_the_plan_starts = None
     if modify.status is not None:
         if modify.status == UserStatus.active and db_user.status == UserStatus.disabled:
             db_user.status = _resolve_enabled_user_status(db_user)
+            if db_user.status == UserStatus.limited and plan_never_started(db_user):
+                db_user.status = UserStatus.on_hold
+                status_once_the_plan_starts = UserStatus.limited
         else:
             db_user.status = modify.status
 
@@ -1424,17 +1430,20 @@ async def modify_user(
             else:
                 db_user.status = UserStatus.expired
 
-    limit_once_the_plan_starts = False
     if modify.data_limit is not None:
         db_user.data_limit = modify.data_limit or None
         if db_user.status not in [UserStatus.expired, UserStatus.disabled]:
             if not db_user.data_limit or db_user.used_traffic < db_user.data_limit:
-                if db_user.status != UserStatus.on_hold:
+                status_once_the_plan_starts = None
+                if db_user.status == UserStatus.limited and plan_never_started(db_user):
+                    db_user.status = UserStatus.on_hold
+                    status_once_the_plan_starts = UserStatus.active
+                elif db_user.status != UserStatus.on_hold:
                     db_user.status = UserStatus.active
 
                 remove_usage_reminder = True
             elif db_user.status == UserStatus.on_hold:
-                limit_once_the_plan_starts = True
+                status_once_the_plan_starts = UserStatus.limited
             else:
                 db_user.status = UserStatus.limited
 
@@ -1452,11 +1461,9 @@ async def modify_user(
     if modify.on_hold_expire_duration is not None:
         db_user.on_hold_expire_duration = modify.on_hold_expire_duration
 
-    if limit_once_the_plan_starts:
-        from app.fork.jobs.usage_limits import start_on_hold_plans
-
+    if status_once_the_plan_starts is not None:
         await start_on_hold_plans(db, [db_user])
-        db_user.status = UserStatus.limited
+        db_user.status = status_once_the_plan_starts
 
     if modify.hwid_limit is not None:
         db_user.hwid_limit = modify.hwid_limit
@@ -1567,7 +1574,10 @@ async def reset_user_data_usage(
     Returns:
         User: The updated user object.
     """
+    from app.fork.jobs.usage_limits import start_limited_holds
+
     await bump_usage_epoch(db, [db_user.id])
+    await start_limited_holds(db, [db_user.id])
     await _reset_users_traffic_and_log(db, [db_user.id], clean_chart_data=clean_chart_data)
 
     if commit:
@@ -1595,8 +1605,11 @@ async def bulk_reset_user_data_usage(
     Returns:
         list[User]: The updated list of user objects.
     """
+    from app.fork.jobs.usage_limits import start_limited_holds
+
     await bump_usage_epoch(db, [db_user.id for db_user in users])
     user_ids = [db_user.id for db_user in users]
+    await start_limited_holds(db, user_ids)
     await _reset_users_traffic_and_log(db, user_ids, clean_chart_data=clean_chart_data)
     if commit:
         await db.commit()
