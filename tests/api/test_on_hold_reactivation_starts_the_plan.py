@@ -322,3 +322,19 @@ def test_a_reseller_capped_at_one_day_cannot_reach_a_user_that_never_expires_by_
         client.delete(f"/api/user/{username}", headers=auth_headers(access_token))
         delete_admin(access_token, admin["username"])
         client.delete(f"/api/admin-role/{role['id']}", headers=auth_headers(access_token))
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_control_a_disabled_user_with_an_expire_and_an_on_hold_duration_keeps_its_expire(access_token, path):
+    username = unique_name(f"reenabled_expire_and_duration_{path}")
+    expire = (datetime.now(UTC) + timedelta(days=10)).replace(microsecond=0)
+    try:
+        user_id = _disabled_hold_over_its_limit(access_token, username)
+        _write(user_id, expire=expire)
+
+        _enable(access_token, path, username, user_id)
+
+        stored = _stored(user_id)
+        assert (stored.status, stored.expire, stored.on_hold_expire_duration) == (UserStatus.limited, expire, ONE_DAY)
+    finally:
+        client.delete(f"/api/user/{username}", headers=auth_headers(access_token))

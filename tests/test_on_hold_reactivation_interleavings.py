@@ -16,7 +16,7 @@ from sqlalchemy.sql.util import find_tables
 
 import app.settings as settings_module
 from app import notification
-from app.db.crud.user import get_user_by_id, modify_user
+from app.db.crud.user import bulk_reset_user_data_usage, get_user_by_id, modify_user, reset_user_data_usage
 from app.db.models import Admin, User, UserStatus
 from app.jobs import record_usages
 from app.models.admin import AdminDetails, AdminRoleData
@@ -32,6 +32,7 @@ DATA_LIMIT = 1000
 BOUND = 60
 CLOCK_SLACK = timedelta(seconds=2)
 SECOND_ACTOR_DELAY = 3.0
+WAIT_PAST_THE_CLOCK_SLACK = CLOCK_SLACK.total_seconds() + 2
 
 Actor = Callable[[], Awaitable[object]]
 
@@ -89,6 +90,25 @@ async def _disabled_hold_over_its_limit(recorder_db) -> tuple[int, int]:
     return admin_id, user_id
 
 
+async def _limited_hold_over_its_limit(recorder_db) -> int:
+    _, (user_id,), _ = await seed_users_and_nodes(recorder_db, user_count=1, node_count=0)
+    async with recorder_db() as session:
+        await session.execute(
+            update(User)
+            .where(User.id == user_id)
+            .values(
+                status=UserStatus.limited,
+                expire=None,
+                on_hold_expire_duration=DURATION,
+                on_hold_timeout=datetime.now(UTC) + timedelta(days=3),
+                data_limit=DATA_LIMIT,
+                used_traffic=DATA_LIMIT + 100,
+            )
+        )
+        await session.commit()
+    return user_id
+
+
 async def _stored(recorder_db, user_id: int) -> SimpleNamespace:
     async with recorder_db() as session:
         row = (
@@ -123,6 +143,7 @@ STARTED_AND_LIMITED = {
     "on_hold_expire_duration": None,
     "on_hold_timeout": None,
 }
+STARTED_AND_ACTIVE = {**STARTED_AND_LIMITED, "status": UserStatus.active}
 
 
 def _toggle_enable(recorder_db, user_id: int) -> Actor:
@@ -149,6 +170,30 @@ def _activate_all(recorder_db, admin_id: int) -> Actor:
         async with recorder_db() as db:
             db_admin = await db.get(Admin, admin_id)
             await AdminOperation(OperatorType.API)._activate_all_disabled_users_for_admin(db, db_admin, OWNER)
+
+    return act
+
+
+def _reset(recorder_db, user_id: int) -> Actor:
+    async def act():
+        async with recorder_db() as db:
+            await reset_user_data_usage(db, await get_user_by_id(db, user_id))
+
+    return act
+
+
+def _bulk_reset(recorder_db, user_id: int) -> Actor:
+    async def act():
+        async with recorder_db() as db:
+            await bulk_reset_user_data_usage(db, [await get_user_by_id(db, user_id)])
+
+    return act
+
+
+def _raise_limit(recorder_db, user_id: int) -> Actor:
+    async def act():
+        async with recorder_db() as db:
+            await modify_user(db, await get_user_by_id(db, user_id), UserModify(data_limit=10 * DATA_LIMIT))
 
     return act
 
@@ -195,6 +240,8 @@ async def _holder_then_waiter(
     hold_at: str,
     waiter: Actor,
     wait_at: str,
+    announce_waiter: bool = False,
+    settle: float = 1.0,
 ) -> tuple[SimpleNamespace, SimpleNamespace, list[datetime], bool]:
     holds = asyncio.Event()
     release = asyncio.Event()
@@ -221,6 +268,10 @@ async def _holder_then_waiter(
         await asyncio.sleep(SECOND_ACTOR_DELAY)
         return result
 
+    async def announced_waiter():
+        reached.set()
+        return await waiter()
+
     monkeypatch.setattr(hold_module, hold_name, hold_after)
     holder_task = asyncio.create_task(holder())
     tasks = [holder_task]
@@ -230,10 +281,10 @@ async def _holder_then_waiter(
     try:
         await asyncio.wait_for(holds.wait(), BOUND)
         monkeypatch.setattr(wait_module, wait_name, wait_before)
-        waiter_task = asyncio.create_task(waiter())
+        waiter_task = asyncio.create_task(announced_waiter() if announce_waiter else waiter())
         tasks.append(waiter_task)
         await asyncio.wait_for(reached.wait(), BOUND)
-        await asyncio.sleep(1.0)
+        await asyncio.sleep(settle)
         waited = not waiter_task.done()
         window.append(datetime.now(UTC))
         release.set()
@@ -311,6 +362,59 @@ async def test_a_single_enable_waiting_behind_a_bulk_enable_does_not_start_the_p
 
     assert waited
     assert _started_inside(after_holder, window) == STARTED_AND_LIMITED
+    assert final == after_holder
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("holder", "waiter"),
+    [(_reset, _bulk_reset), (_bulk_reset, _reset)],
+    ids=["bulk_reset_behind_single_reset", "single_reset_behind_bulk_reset"],
+)
+async def test_a_reset_waiting_behind_another_reset_does_not_start_the_plan_of_a_limited_hold_again(
+    monkeypatch: pytest.MonkeyPatch, recorder_db, holder, waiter
+):
+    _needs_row_locks()
+    user_id = await _limited_hold_over_its_limit(recorder_db)
+
+    after_holder, final, window, waited = await _holder_then_waiter(
+        monkeypatch,
+        recorder_db,
+        user_id,
+        holder=holder(recorder_db, user_id),
+        hold_at="app.db.crud.user.bump_usage_epoch",
+        waiter=waiter(recorder_db, user_id),
+        wait_at="app.db.crud.user.bump_usage_epoch",
+        announce_waiter=True,
+        settle=WAIT_PAST_THE_CLOCK_SLACK,
+    )
+
+    assert waited
+    assert _started_inside(after_holder, window) == STARTED_AND_ACTIVE
+    assert final == after_holder
+
+
+@pytest.mark.asyncio
+async def test_a_reset_waiting_behind_a_limit_raise_does_not_start_the_plan_of_a_limited_hold_again(
+    monkeypatch: pytest.MonkeyPatch, recorder_db
+):
+    _needs_row_locks()
+    user_id = await _limited_hold_over_its_limit(recorder_db)
+
+    after_holder, final, window, waited = await _holder_then_waiter(
+        monkeypatch,
+        recorder_db,
+        user_id,
+        holder=_raise_limit(recorder_db, user_id),
+        hold_at="app.db.crud.user.refresh_user_state_for_update",
+        waiter=_reset(recorder_db, user_id),
+        wait_at="app.db.crud.user.bump_usage_epoch",
+        announce_waiter=True,
+        settle=WAIT_PAST_THE_CLOCK_SLACK,
+    )
+
+    assert waited
+    assert _started_inside(after_holder, window) == STARTED_AND_ACTIVE
     assert final == after_holder
 
 
