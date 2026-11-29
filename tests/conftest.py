@@ -143,6 +143,13 @@ def loop_bound_node_state_per_test_loop(monkeypatch):
         monkeypatch.setattr(bridge_memory, "_init_lock", asyncio.Lock())
 
 
+@pytest.fixture(autouse=True)
+def ambiguous_node_starts_are_fresh_per_test(monkeypatch):
+    node_extras = sys.modules.get("app.fork.operation.node_extras")
+    if node_extras is not None:
+        monkeypatch.setattr(node_extras, "_ambiguous_starts", {})
+
+
 def _fresh_host_manager_locks() -> None:
     hosts = sys.modules.get("app.core.hosts")
     if hosts is not None:
