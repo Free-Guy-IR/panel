@@ -14,6 +14,7 @@ import {
   speedPermissions,
   uncappedBackends,
   validateLevelForm,
+  visibleTone,
   type NodeCapStatus,
 } from './speed-cap'
 
@@ -143,6 +144,12 @@ describe('describeSpeedError', () => {
     expect(describeSpeedError({ status: 404, data: {} })).toEqual({ kind: 'not_found', what: 'unknown' })
   })
 
+  it('tells a missing server and an unknown entry point apart from other errors', () => {
+    expect(describeSpeedError({ status: 404, data: { detail: 'Node 99 not found' } })).toEqual({ kind: 'not_found', what: 'node' })
+    expect(describeSpeedError({ status: 400, data: { detail: "Unknown inbound tag 'vless-x'" } })).toEqual({ kind: 'unknown_tag', detail: "Unknown inbound tag 'vless-x'" })
+    expect(describeSpeedError({ status: 400, data: { detail: 'something else' } })).toEqual({ kind: 'bad_request', detail: 'something else' })
+  })
+
   it('maps 403, 422 and anything else', () => {
     expect(describeSpeedError({ status: 403, data: { detail: 'Permission denied' } })).toEqual({ kind: 'forbidden' })
     expect(describeSpeedError({ status: 422, data: { detail: [{ msg: 'Input should be less than or equal to 10000' }, { msg: 'Field required' }] } })).toEqual({
@@ -182,6 +189,15 @@ describe('per-node state', () => {
     ).toEqual(['l2tp', 'sing-box', 'wireguard'])
     expect(uncappedBackends([node({})])).toEqual([])
     expect(uncappedBackends([])).toEqual([])
+  })
+
+  it('never polls or shows a state for a node whose details are hidden from the admin', () => {
+    const hidden = node({ node_name: null, state: null, reason: null, confirmed_at: null, uncapped_backends: null })
+    expect(visibleTone(hidden)).toBeNull()
+    expect(visibleTone(node({ state: 'applied' }))).toBe('applied')
+    expect(needsPolling({ username: 'u', level: null, down_mbps: null, up_mbps: null, cap_revision: null, per_node: [hidden] })).toBe(false)
+    expect(capCounts([hidden, node({ state: 'applied' })])).toEqual({ applied: 1, not_applied: 0, not_supported: 0 })
+    expect(uncappedBackends([hidden, node({ uncapped_backends: ['sing-box'] })])).toEqual(['sing-box'])
   })
 
   it('keeps polling only while some node has not applied the cap', () => {
@@ -231,43 +247,56 @@ describe('speedPermissions', () => {
   const admin = (permissions: Record<string, Record<string, unknown>>, extra: Record<string, unknown> = {}) =>
     ({ username: 'a', role: { is_owner: false, permissions }, ...extra }) as unknown as AdminDetails
 
+  const none = { canListLevels: false, canManageLevels: false, canReadUserSpeed: false, canAssignLevel: false, canPickServers: false, canPickConfigs: false }
+
   it('gives an owner everything', () => {
     expect(speedPermissions({ username: 'o', role: { is_owner: true, permissions: {} } } as unknown as AdminDetails)).toEqual({
       canListLevels: true,
       canManageLevels: true,
       canReadUserSpeed: true,
       canAssignLevel: true,
+      canPickServers: true,
+      canPickConfigs: true,
     })
   })
 
   it('lists levels with nodes.read or users.read and manages them only with nodes.update', () => {
-    expect(speedPermissions(admin({ users: { read: true } }))).toEqual({
-      canListLevels: true,
-      canManageLevels: false,
-      canReadUserSpeed: true,
-      canAssignLevel: false,
-    })
-    expect(speedPermissions(admin({ nodes: { read: true, update: true } }))).toEqual({
-      canListLevels: true,
-      canManageLevels: true,
-      canReadUserSpeed: false,
-      canAssignLevel: false,
-    })
+    expect(speedPermissions(admin({ users: { read: true } }))).toEqual({ ...none, canListLevels: true, canReadUserSpeed: true })
+    expect(speedPermissions(admin({ nodes: { read: true, update: true } }))).toEqual({ ...none, canListLevels: true, canManageLevels: true })
     expect(speedPermissions(admin({ users: { read: { scope: 1 }, update: { scope: 1 } } }))).toEqual({
+      ...none,
       canListLevels: true,
-      canManageLevels: false,
       canReadUserSpeed: true,
       canAssignLevel: true,
     })
   })
 
-  it('denies writes to a limited admin and everything to nobody', () => {
-    expect(speedPermissions(admin({ nodes: { read: true, update: true }, users: { read: true, update: true } }, { is_limited: true }))).toEqual({
+  it('shows the server picker only with nodes.read_simple and the config picker only with hosts.read, like their endpoints', () => {
+    expect(speedPermissions(admin({ users: { read: true, update: true }, nodes: { read_simple: true } }))).toEqual({
+      ...none,
       canListLevels: true,
-      canManageLevels: false,
       canReadUserSpeed: true,
-      canAssignLevel: false,
+      canAssignLevel: true,
+      canPickServers: true,
     })
-    expect(speedPermissions(null)).toEqual({ canListLevels: false, canManageLevels: false, canReadUserSpeed: false, canAssignLevel: false })
+    expect(speedPermissions(admin({ users: { read: true, update: true }, hosts: { read: true } }))).toEqual({
+      ...none,
+      canListLevels: true,
+      canReadUserSpeed: true,
+      canAssignLevel: true,
+      canPickConfigs: true,
+    })
+    expect(speedPermissions(admin({ users: { read: true, update: true }, nodes: { read_simple: { scope: 0 } } })).canPickServers).toBe(false)
+  })
+
+  it('denies writes to a limited admin and everything to nobody', () => {
+    expect(speedPermissions(admin({ nodes: { read: true, update: true, read_simple: true }, users: { read: true, update: true }, hosts: { read: true } }, { is_limited: true }))).toEqual({
+      ...none,
+      canListLevels: true,
+      canReadUserSpeed: true,
+      canPickServers: true,
+      canPickConfigs: true,
+    })
+    expect(speedPermissions(null)).toEqual(none)
   })
 })

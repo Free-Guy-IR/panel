@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils'
 import dayjs from 'dayjs'
 import { AlertTriangle, CheckCircle2, CircleSlash, Clock, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { nodeCapTone, uncappedBackends, type NodeCapStatus, type NodeCapTone } from './speed-cap'
+import { uncappedBackends, visibleTone, type NodeCapStatus, type NodeCapTone } from './speed-cap'
 import { reasonText, stateLabel } from './speed-messages'
 
 const TONE_CLASSES: Record<NodeCapTone, string> = {
@@ -46,44 +46,48 @@ export function NodeCapList({ perNode, levelAssigned }: { perNode: NodeCapStatus
       {levelAssigned ? <UncappedWarning backends={uncappedBackends(perNode)} /> : <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.removalPending')}</p>}
       <ul className="divide-y rounded-md border">
         {perNode.map(node => {
-          const tone = nodeCapTone(node.state)
-          const Icon = TONE_ICONS[tone]
-          const reason = reasonText(t, node.reason)
+          const tone = visibleTone(node)
+          const reason = tone === null ? null : reasonText(t, node.reason)
+          const backends = node.uncapped_backends ?? []
+          const Icon = tone === null ? null : TONE_ICONS[tone]
           return (
             <li key={node.node_id} className="flex flex-col gap-2 p-3 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center gap-2">
-                  <bdi className="truncate text-sm font-medium">{node.node_name}</bdi>
+                  {node.node_name && <bdi className="truncate text-sm font-medium">{node.node_name}</bdi>}
                   <bdi className="text-muted-foreground/70 font-mono text-[10px]">#{node.node_id}</bdi>
                 </div>
+                {tone === null && <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.detailsHidden')}</p>}
                 {reason && (
                   <p className="text-muted-foreground text-xs leading-relaxed">
                     <bdi>{reason}</bdi>
                   </p>
                 )}
-                {levelAssigned && node.uncapped_backends.length > 0 && (
+                {levelAssigned && backends.length > 0 && (
                   <p className="text-xs text-amber-700 dark:text-amber-400">
                     {t('settings.speedLevels.nodeUncapped')}:{' '}
                     <bdi dir="ltr" className="font-mono">
-                      {node.uncapped_backends.join(', ')}
+                      {backends.join(', ')}
                     </bdi>
                   </p>
                 )}
               </div>
-              <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
-                <Badge variant="outline" className={cn('gap-1 font-medium', TONE_CLASSES[tone])}>
-                  <Icon className="h-3 w-3" />
-                  {stateLabel(t, tone)}
-                </Badge>
-                {node.confirmed_at && (
-                  <span className="text-muted-foreground text-[10px]">
-                    {t('settings.speedLevels.user.confirmedAt')}{' '}
-                    <bdi dir="ltr" className="tabular-nums">
-                      {dayjs(node.confirmed_at).format('YYYY-MM-DD HH:mm')}
-                    </bdi>
-                  </span>
-                )}
-              </div>
+              {tone !== null && Icon && (
+                <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
+                  <Badge variant="outline" className={cn('gap-1 font-medium', TONE_CLASSES[tone])}>
+                    <Icon className="h-3 w-3" />
+                    {stateLabel(t, tone)}
+                  </Badge>
+                  {node.confirmed_at && (
+                    <span className="text-muted-foreground text-[10px]">
+                      {t('settings.speedLevels.user.confirmedAt')}{' '}
+                      <bdi dir="ltr" className="tabular-nums">
+                        {dayjs(node.confirmed_at).format('YYYY-MM-DD HH:mm')}
+                      </bdi>
+                    </span>
+                  )}
+                </div>
+              )}
             </li>
           )
         })}

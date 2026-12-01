@@ -46,6 +46,7 @@ import { parseDateInput } from '@/utils/dateTimeParsing'
 import { bytesToFormGigabytes, formatBytes, formGigabytesToBytes, gbToBytes } from '@/utils/formatByte'
 import { invalidateUserMetricsQueries, upsertUserInUsersCache } from '@/utils/usersCache'
 import { type ProxySettingsValues, regenerateAllProxyCredentials, revokeSubscriptionIntoForm } from '@/fork/users/proxy-credentials'
+import { UserSpeedSection } from '@/fork/users/user-speed-section'
 import { hasPermission, hasScopeAll } from '@/utils/rbac'
 import { toWholeSeconds } from '@/utils/timeUnitSeconds'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -1415,6 +1416,7 @@ function UserModal({ isDialogOpen, onOpenChange, form, editingUser, editingUserI
               </div>
             </AccordionContent>
           </AccordionItem>
+          <UserSpeedSection username={currentUsername} />
         </Accordion>
       </div>
     )

@@ -11,11 +11,57 @@ import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { NodeCapList } from './node-cap-list'
-import { UNLIMITED_VALUE, describeSpeedError, levelSelectValue, parseLevelSelectValue, speedPermissions, type SpeedLevel } from './speed-cap'
+import { UNLIMITED_VALUE, describeSpeedError, levelSelectValue, parseLevelSelectValue, speedPermissions, type SpeedLevel, type UserSpeed } from './speed-cap'
 import { useAssignUserSpeedLevel, useSpeedLevels, useUserSpeed } from './speed-client'
-import { mbpsText, speedErrorMessage } from './speed-messages'
+import { mbpsText, speedErrorMessage, speedErrorWithDetail } from './speed-messages'
+import { SpeedScopeEditor } from './speed-scope-editor'
+import { EVERYWHERE, assignmentBody, assignmentChanged, scopeDraftFrom, scopeError, scopeWarnings, type ScopeDraft } from './speed-scope'
 
 type LevelOption = Pick<SpeedLevel, 'id' | 'name'> & { down_mbps: number | null; up_mbps: number | null }
+
+function ScopeSummary({ speed }: { speed: UserSpeed }) {
+  const { t } = useTranslation()
+  const draft = scopeDraftFrom(speed.scope)
+  const warnings = scopeWarnings(speed.scope)
+  const names = new Map(speed.per_node.map(node => [node.node_id, node.node_name]))
+
+  return (
+    <div className="space-y-2">
+      {warnings.noServers && (
+        <Alert variant="destructive">
+          <AlertDescription className="text-xs">{t('settings.speedLevels.scope.warningNoServers')}</AlertDescription>
+        </Alert>
+      )}
+      {warnings.noConfigs && (
+        <Alert variant="destructive">
+          <AlertDescription className="text-xs">{t('settings.speedLevels.scope.warningNoConfigs')}</AlertDescription>
+        </Alert>
+      )}
+      <div className="text-muted-foreground text-xs">
+        {draft.mode === 'everywhere' ? (
+          t('settings.speedLevels.scope.summaryEverywhere')
+        ) : (
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
+            <span>{t('settings.speedLevels.scope.summarySelected')}:</span>
+            {draft.nodeIds.length > 0 && (
+              <span>
+                {t('settings.speedLevels.scope.servers')}: <bdi>{draft.nodeIds.map(nodeId => names.get(nodeId) ?? `#${nodeId}`).join(', ')}</bdi>
+              </span>
+            )}
+            {draft.inboundTags.length > 0 && (
+              <span>
+                {t('settings.speedLevels.scope.entryPoints')}:{' '}
+                <bdi dir="ltr" className="font-mono">
+                  {draft.inboundTags.join(', ')}
+                </bdi>
+              </span>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
 
 export function UserSpeedPanel({ username }: { username: string }) {
   const { t } = useTranslation()
@@ -26,11 +72,17 @@ export function UserSpeedPanel({ username }: { username: string }) {
   const assign = useAssignUserSpeedLevel()
   const speed = speedQuery.data
   const currentLevelId = speed?.level?.id ?? null
+  const scopeKey = JSON.stringify(speed?.scope ?? null)
   const [selection, setSelection] = useState(levelSelectValue(currentLevelId))
+  const [draft, setDraft] = useState<ScopeDraft>(EVERYWHERE)
 
   useEffect(() => {
     setSelection(levelSelectValue(currentLevelId))
   }, [currentLevelId, username])
+
+  useEffect(() => {
+    setDraft(scopeDraftFrom(JSON.parse(scopeKey)))
+  }, [scopeKey, username])
 
   const options = useMemo<LevelOption[]>(() => {
     const listed: LevelOption[] = levelsQuery.data?.levels ?? []
@@ -62,16 +114,18 @@ export function UserSpeedPanel({ username }: { username: string }) {
   }
 
   const chosen = parseLevelSelectValue(selection)
-  const unchanged = chosen === currentLevelId
   const levelAssigned = speed.level !== null
+  const blocked = chosen === undefined || (chosen !== null && scopeError(draft) !== null)
+  const changed = chosen !== undefined && assignmentChanged(speed, chosen, draft)
 
   const onApply = async () => {
-    if (chosen === undefined || unchanged) return
+    if (chosen === undefined || blocked || !changed) return
+    const body = assignmentBody(chosen, draft)
     try {
-      await assign.mutateAsync({ username, levelId: chosen })
+      await assign.mutateAsync({ username, levelId: body.level_id, scope: body.scope })
       toast.success(t('success', { defaultValue: 'Success' }), { description: t('settings.speedLevels.user.saved') })
     } catch (error) {
-      toast.error(t('error', { defaultValue: 'Error' }), { description: speedErrorMessage(t, describeSpeedError(error)) })
+      toast.error(t('error', { defaultValue: 'Error' }), { description: speedErrorWithDetail(t, describeSpeedError(error)) })
     }
   }
 
@@ -95,18 +149,20 @@ export function UserSpeedPanel({ username }: { username: string }) {
             </div>
           )}
         </div>
-        <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => void speedQuery.refetch()} disabled={speedQuery.isFetching}>
+        <Button type="button" variant="outline" size="sm" className="h-8 gap-1.5" onClick={() => void speedQuery.refetch()} disabled={speedQuery.isFetching}>
           <RefreshCw className={cn('h-3.5 w-3.5', speedQuery.isFetching && 'animate-spin')} />
           {t('autoRefresh.refreshNow')}
         </Button>
       </div>
 
+      {levelAssigned && <ScopeSummary speed={speed} />}
+
       {permissions.canAssignLevel ? (
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-          <div className="flex-1 space-y-2">
+        <div className="space-y-3">
+          <div className="space-y-2">
             <Label>{t('settings.speedLevels.user.level')}</Label>
-            <Select value={selection} onValueChange={setSelection}>
-              <SelectTrigger>
+            <Select value={selection} onValueChange={value => parseLevelSelectValue(value) !== undefined && setSelection(value)}>
+              <SelectTrigger aria-label={t('settings.speedLevels.user.level')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -122,9 +178,12 @@ export function UserSpeedPanel({ username }: { username: string }) {
               </SelectContent>
             </Select>
           </div>
-          <LoaderButton onClick={onApply} isLoading={assign.isPending} disabled={chosen === undefined || unchanged}>
-            {t('apply')}
-          </LoaderButton>
+          {chosen != null && <SpeedScopeEditor draft={draft} onChange={setDraft} canPickServers={permissions.canPickServers} canPickConfigs={permissions.canPickConfigs} />}
+          <div className="flex justify-end">
+            <LoaderButton type="button" onClick={onApply} isLoading={assign.isPending} disabled={blocked || !changed}>
+              {t('apply')}
+            </LoaderButton>
+          </div>
         </div>
       ) : (
         <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.noAssignPermission')}</p>

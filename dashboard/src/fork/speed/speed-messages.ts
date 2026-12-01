@@ -1,5 +1,6 @@
 import type { TFunction } from 'i18next'
 import { MAX_LEVEL_MBPS, MAX_LEVEL_NAME_LENGTH, MAX_SPEED_LEVELS, MIN_LEVEL_MBPS, localizeReason, type LevelFormError, type NodeCapTone, type SpeedError } from './speed-cap'
+import type { ScopeError } from './speed-scope'
 
 const STATE_KEYS: Record<NodeCapTone, string> = {
   applied: 'settings.speedLevels.state.applied',
@@ -43,7 +44,12 @@ export function speedErrorMessage(t: TFunction, error: SpeedError): string {
     case 'not_found':
       if (error.what === 'level') return t('settings.speedLevels.errors.levelNotFound')
       if (error.what === 'user') return t('settings.speedLevels.errors.userNotFound')
+      if (error.what === 'node') return t('settings.speedLevels.errors.nodeNotFound')
       return t('settings.speedLevels.errors.notFound')
+    case 'unknown_tag':
+      return t('settings.speedLevels.errors.unknownTag')
+    case 'bad_request':
+      return t('settings.speedLevels.errors.badRequest')
     case 'forbidden':
       return t('settings.speedLevels.errors.forbidden')
     case 'invalid':
@@ -73,4 +79,20 @@ export function mbpsText(t: TFunction, value: number | null | undefined): string
 export function deleteErrorDescription(t: TFunction, error: SpeedError): string {
   const message = speedErrorMessage(t, error)
   return error.kind === 'in_use' ? `${message}. ${t('settings.speedLevels.errors.inUseHint')}` : message
+}
+
+const SCOPE_ERROR_KEYS: Record<ScopeError, string> = {
+  scope_empty: 'settings.speedLevels.scope.empty',
+  scope_no_servers: 'settings.speedLevels.scope.noServersChosen',
+  scope_no_configs: 'settings.speedLevels.scope.noConfigsChosen',
+}
+
+export function scopeErrorMessage(t: TFunction, error: ScopeError): string {
+  return t(SCOPE_ERROR_KEYS[error])
+}
+
+export function speedErrorWithDetail(t: TFunction, error: SpeedError): string {
+  const message = speedErrorMessage(t, error)
+  const detail = speedErrorDetail(error)
+  return detail ? `${message} (${detail})` : message
 }

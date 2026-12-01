@@ -79,6 +79,16 @@ describe('speed client wire format', () => {
     expect(JSON.parse(seen[1].body as string)).toEqual({ level_id: null })
   })
 
+  it('assigns a level on chosen servers and configs with the scope in the body', async () => {
+    await assignUserSpeedLevel('alice', 3, { node_ids: [1, 2], inbound_tags: ['vless-ws'] })
+    expect(JSON.parse(seen[0].body as string)).toEqual({ level_id: 3, scope: { node_ids: [1, 2], inbound_tags: ['vless-ws'] } })
+  })
+
+  it('sends no scope key at all for every server and config', async () => {
+    await assignUserSpeedLevel('alice', 3)
+    expect(Object.keys(JSON.parse(seen[0].body as string))).toEqual(['level_id'])
+  })
+
   it('reads a user speed with the username encoded', async () => {
     await getUserSpeed('a b/c')
     expect(seen[0].method).toBe('GET')

@@ -14,6 +14,7 @@ const sources = [
     .map(name => join(speedDir, name)),
   join(dashboardRoot, 'src', 'fork', 'pages', 'speed-levels.tsx'),
   join(dashboardRoot, 'src', 'fork', 'pages', 'tabs.ts'),
+  join(dashboardRoot, 'src', 'fork', 'users', 'user-speed-section.tsx'),
 ]
 const code = sources.map(file => readFileSync(file, 'utf8')).join('\n')
 const featureKeys = [...new Set([...code.matchAll(/'(settings\.speedLevels\.[A-Za-z0-9_.]+)'/g)].map(match => match[1]))]

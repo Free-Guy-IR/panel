@@ -1,5 +1,6 @@
 import type { AdminDetails } from '@/service/api'
 import { hasPermission } from '@/utils/rbac'
+import type { SpeedScope } from './speed-scope'
 
 export const MIN_LEVEL_MBPS = 1
 export const MAX_LEVEL_MBPS = 10_000
@@ -32,11 +33,11 @@ export interface SpeedLevelPayload {
 
 export interface NodeCapStatus {
   node_id: number
-  node_name: string
-  state: string
+  node_name: string | null
+  state: string | null
   reason: string | null
   confirmed_at: string | null
-  uncapped_backends: string[]
+  uncapped_backends: string[] | null
 }
 
 export interface UserSpeed {
@@ -46,6 +47,7 @@ export interface UserSpeed {
   up_mbps: number | null
   cap_revision: number | null
   per_node: NodeCapStatus[]
+  scope?: SpeedScope | null
 }
 
 export type LevelField = 'name' | 'down' | 'up' | 'form'
@@ -71,7 +73,9 @@ export type SpeedError =
   | { kind: 'name_taken' }
   | { kind: 'too_many' }
   | { kind: 'level_removed' }
-  | { kind: 'not_found'; what: 'level' | 'user' | 'unknown' }
+  | { kind: 'not_found'; what: 'level' | 'user' | 'node' | 'unknown' }
+  | { kind: 'unknown_tag'; detail: string | null }
+  | { kind: 'bad_request'; detail: string | null }
   | { kind: 'forbidden' }
   | { kind: 'invalid'; detail: string | null }
   | { kind: 'conflict'; detail: string | null }
@@ -84,6 +88,8 @@ export interface SpeedPermissions {
   canManageLevels: boolean
   canReadUserSpeed: boolean
   canAssignLevel: boolean
+  canPickServers: boolean
+  canPickConfigs: boolean
 }
 
 const NAME_TAKEN_DETAIL = 'A speed level with this name already exists'
@@ -91,6 +97,8 @@ const TOO_MANY_DETAIL = /^At most \d+ speed levels can exist$/
 const LEVEL_REMOVED_DETAIL = 'The speed level was removed while it was being assigned'
 const LEVEL_NOT_FOUND_DETAIL = 'Speed level not found'
 const USER_NOT_FOUND_DETAIL = 'User not found'
+const NODE_DETAIL = /\bnodes?\b/i
+const TAG_DETAIL = /\b(inbound|tags?)\b/i
 const MAIN_CORE_REASON = /^the node's main core is (.+), which cannot enforce speed caps$/
 
 const KNOWN_REASONS: Record<string, string> = {
@@ -183,7 +191,12 @@ export function describeSpeedError(error: unknown): SpeedError {
   if (status === 404) {
     if (detail === LEVEL_NOT_FOUND_DETAIL) return { kind: 'not_found', what: 'level' }
     if (detail === USER_NOT_FOUND_DETAIL) return { kind: 'not_found', what: 'user' }
+    if (detail !== null && NODE_DETAIL.test(detail)) return { kind: 'not_found', what: 'node' }
     return { kind: 'not_found', what: 'unknown' }
+  }
+  if (status === 400) {
+    if (detail !== null && TAG_DETAIL.test(detail)) return { kind: 'unknown_tag', detail }
+    return { kind: 'bad_request', detail }
   }
   if (status === 403) return { kind: 'forbidden' }
   if (status === 422) return { kind: 'invalid', detail }
@@ -198,9 +211,16 @@ export function nodeCapTone(state: string): NodeCapTone {
   return 'not_applied'
 }
 
+export function visibleTone(node: Pick<NodeCapStatus, 'state'>): NodeCapTone | null {
+  return node.state == null ? null : nodeCapTone(node.state)
+}
+
 export function capCounts(perNode: readonly NodeCapStatus[]): Record<NodeCapTone, number> {
   const counts: Record<NodeCapTone, number> = { applied: 0, not_applied: 0, not_supported: 0 }
-  for (const node of perNode) counts[nodeCapTone(node.state)] += 1
+  for (const node of perNode) {
+    const tone = visibleTone(node)
+    if (tone !== null) counts[tone] += 1
+  }
   return counts
 }
 
@@ -209,7 +229,7 @@ export function uncappedBackends(perNode: readonly NodeCapStatus[]): string[] {
 }
 
 export function needsPolling(speed: UserSpeed | undefined | null): boolean {
-  return !!speed && speed.per_node.some(node => nodeCapTone(node.state) === 'not_applied')
+  return !!speed && speed.per_node.some(node => visibleTone(node) === 'not_applied')
 }
 
 export function localizeReason(reason: string | null | undefined): ReasonView | null {
@@ -238,5 +258,7 @@ export function speedPermissions(admin: AdminDetails | null | undefined): SpeedP
     canManageLevels: hasPermission(admin, 'nodes', 'update'),
     canReadUserSpeed: hasPermission(admin, 'users', 'read'),
     canAssignLevel: hasPermission(admin, 'users', 'update'),
+    canPickServers: hasPermission(admin, 'nodes', 'read_simple'),
+    canPickConfigs: hasPermission(admin, 'hosts', 'read'),
   }
 }

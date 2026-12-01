@@ -1,6 +1,7 @@
 import { fetcher } from '@/service/http'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { needsPolling, type SpeedLevel, type SpeedLevelPayload, type SpeedLevelsResponse, type UserSpeed } from './speed-cap'
+import type { SpeedScope } from './speed-scope'
 
 export const SPEED_LEVELS_PATH = '/api/fork/speed-levels'
 export const USER_SPEED_POLL_MS = 10_000
@@ -21,7 +22,8 @@ export const deleteSpeedLevel = (levelId: number) => fetcher<{ id: number }>(lev
 
 export const getUserSpeed = (username: string, signal?: AbortSignal) => fetcher<UserSpeed>(`${userPath(username)}/speed`, { method: 'GET', signal })
 
-export const assignUserSpeedLevel = (username: string, levelId: number | null) => fetcher<UserSpeed>(`${userPath(username)}/speed-level`, { method: 'PUT', body: { level_id: levelId } })
+export const assignUserSpeedLevel = (username: string, levelId: number | null, scope?: SpeedScope) =>
+  fetcher<UserSpeed>(`${userPath(username)}/speed-level`, { method: 'PUT', body: scope === undefined ? { level_id: levelId } : { level_id: levelId, scope } })
 
 export function useSpeedLevels(enabled: boolean) {
   return useQuery({
@@ -67,7 +69,7 @@ export function useDeleteSpeedLevel() {
 export function useAssignUserSpeedLevel() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ username, levelId }: { username: string; levelId: number | null }) => assignUserSpeedLevel(username, levelId),
+    mutationFn: ({ username, levelId, scope }: { username: string; levelId: number | null; scope?: SpeedScope }) => assignUserSpeedLevel(username, levelId, scope),
     onSuccess: (speed, { username }) => {
       queryClient.setQueryData(userSpeedKey(username), speed)
       queryClient.invalidateQueries({ queryKey: speedLevelsKey })

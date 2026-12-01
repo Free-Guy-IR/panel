@@ -95,6 +95,14 @@ describe('per-node cap status', () => {
     expect(html).toContain('The cap was removed')
   })
 
+  it('shows a node whose details are hidden by its id and says the details are not visible', async () => {
+    const html = await render('en', [node({ node_id: 7, node_name: null, state: null, reason: null, confirmed_at: null, uncapped_backends: null })])
+    expect(html).toContain('#7')
+    expect(html).toContain('Node details are not visible to you')
+    expect(html).not.toContain('Not applied')
+    expect(html).not.toContain('Applied')
+  })
+
   it('says there are no nodes when the list is empty', async () => {
     const html = await render('en', [])
     expect(html).toContain('There are no nodes')
@@ -132,6 +140,9 @@ describe('speed error messages', () => {
         { kind: 'not_found', what: 'level' },
         { kind: 'not_found', what: 'user' },
         { kind: 'not_found', what: 'unknown' },
+        { kind: 'not_found', what: 'node' },
+        { kind: 'unknown_tag', detail: null },
+        { kind: 'bad_request', detail: null },
         { kind: 'forbidden' },
         { kind: 'invalid', detail: null },
         { kind: 'conflict', detail: null },

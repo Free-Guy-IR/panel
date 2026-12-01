@@ -395,7 +395,10 @@
         "forbidden": "You do not have permission for this.",
         "invalid": "The server did not accept these values.",
         "conflict": "The server refused the change.",
-        "unknown": "Something went wrong. Try again."
+        "unknown": "Something went wrong. Try again.",
+        "nodeNotFound": "One of the chosen servers no longer exists. Refresh and choose again.",
+        "unknownTag": "One of the chosen configs comes in through an entry point the panel does not know. Refresh and choose again.",
+        "badRequest": "The server refused the request."
       },
       "state": {
         "applied": "Applied",
@@ -424,7 +427,34 @@
         "nodes": "Status on each node",
         "noNodes": "There are no nodes.",
         "removalPending": "The cap was removed; these nodes have not confirmed the removal yet.",
-        "confirmedAt": "Confirmed"
+        "confirmedAt": "Confirmed",
+        "detailsHidden": "Node details are not visible to you"
+      },
+      "scope": {
+        "title": "Where the cap applies",
+        "everywhere": "All servers and all configs",
+        "selected": "Only these",
+        "servers": "Servers",
+        "configs": "Configs",
+        "entryPoints": "Entry points",
+        "searchServers": "Search servers",
+        "searchConfigs": "Search configs",
+        "noServers": "No server found.",
+        "noConfigs": "No config found.",
+        "serversHint": "No server chosen means every server.",
+        "configsHint": "No config chosen means every config.",
+        "sharedEntryNote": "Configs that come in through one entry point on one server cannot be told apart and are capped together.",
+        "empty": "Choose at least one server or config.",
+        "noServersChosen": "Choose at least one server, or put the cap on all servers and all configs.",
+        "noConfigsChosen": "Choose at least one config, or put the cap on all servers and all configs.",
+        "hiddenServers_one": "Limited to {{count}} server",
+        "hiddenServers_other": "Limited to {{count}} servers",
+        "hiddenConfigs_one": "Limited to {{count}} entry point",
+        "hiddenConfigs_other": "Limited to {{count}} entry points",
+        "summaryEverywhere": "On all servers and all configs",
+        "summarySelected": "Only on",
+        "warningNoServers": "This cap applies on no server: every server chosen for it was deleted. Choose servers again or put it on all servers.",
+        "warningNoConfigs": "This cap applies on no config: every entry point chosen for it is gone. Choose configs again or put it on all configs."
       }
     },
     "speed-levels": {
