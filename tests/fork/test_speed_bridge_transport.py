@@ -196,3 +196,35 @@ async def test_rest_errors_land_in_the_right_panel_state(rest_node, status_code,
         with pytest.raises(NodeAPIError) as raised:
             await speed_push.send_set_user_speeds(node, SHARED_ENTRIES)
         assert raised.value.code == status_code
+
+
+def _spy_timeouts(node, name: str) -> list:
+    timeouts = []
+    real = getattr(node, name)
+
+    async def spy(*args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return await real(*args, **kwargs)
+
+    setattr(node, name, spy)
+    return timeouts
+
+
+async def test_grpc_set_user_speeds_waits_thirty_seconds_not_the_node_default(grpc_node):
+    _, node = grpc_node
+    timeouts = _spy_timeouts(node, "_handle_grpc_request")
+
+    await speed_push.send_set_user_speeds(node, SHARED_ENTRIES)
+    await speed_push.send_set_user_speeds(node, SHARED_ENTRIES, replace_all=True, snapshot_revision=SHARED_SNAPSHOT)
+
+    assert timeouts == [speed_push.SET_USER_SPEEDS_TIMEOUT_SECONDS] * 2 == [30, 30]
+
+
+async def test_rest_set_user_speeds_waits_thirty_seconds_not_the_node_default(rest_node):
+    _, node = rest_node
+    timeouts = _spy_timeouts(node, "_make_request")
+
+    await speed_push.send_set_user_speeds(node, SHARED_ENTRIES)
+    await speed_push.send_set_user_speeds(node, SHARED_ENTRIES, replace_all=True, snapshot_revision=SHARED_SNAPSHOT)
+
+    assert timeouts == [speed_push.SET_USER_SPEEDS_TIMEOUT_SECONDS] * 2 == [30, 30]

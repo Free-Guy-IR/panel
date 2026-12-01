@@ -27,6 +27,7 @@ SCOPED_CHUNK = 1000
 PENDING_ROUNDS = 20
 RECONCILE_INTERVAL_SECONDS = 300.0
 HEAL_SPACING_SECONDS = 10.0
+SET_USER_SPEEDS_TIMEOUT_SECONDS = 30
 NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
 NO_ENTRY_POINT_SUPPORT = "this panel's node bridge cannot limit a cap to entry points yet"
 
@@ -153,7 +154,7 @@ async def send_set_user_speeds(
         raise SpeedCapUnsupported(NO_BRIDGE_SUPPORT)
     request = set_user_speeds_request(entries, replace_all=replace_all, snapshot_revision=snapshot_revision)
     try:
-        response = await method(request)
+        response = await method(request, timeout=SET_USER_SPEEDS_TIMEOUT_SECONDS)
     except NodeAPIError as exc:
         if exc.code in UNSUPPORTED_CODES:
             raise SpeedCapUnsupported(f"the node does not support speed caps ({exc.code}: {exc.detail})") from exc
