@@ -53,8 +53,27 @@ def _node_proto_request(entries, replace_all, snapshot_revision):
 @needs_bridge
 def test_the_bridge_messages_carry_the_node_field_numbers():
     for name in ("SpeedEntry", "SetUserSpeedsRequest", "SpeedRejection", "SetUserSpeedsResponse"):
-        assert _layout(getattr(service_pb2, name)) == _layout(getattr(speed_contract, name)), name
+        bridge, contract = _layout(getattr(service_pb2, name)), _layout(getattr(speed_contract, name))
+        assert bridge.items() <= contract.items(), name
+        assert set(contract) - set(bridge) <= {"inbound_tags"}, name
     assert _layout(service_pb2.BaseInfoResponse)["supports_speed_cap"] == 8
+
+
+@pytest.mark.skipif(
+    not hasattr(service_pb2, "SpeedEntry") or "inbound_tags" not in service_pb2.SpeedEntry.DESCRIPTOR.fields_by_name,
+    reason="the installed bridge has no SpeedEntry.inbound_tags; it arrives with the bridge rev 7 pin bump",
+)
+def test_entry_points_travel_in_field_five_like_the_node_proto():
+    entries = [SpeedEntry("12", 10_000_000, 0, 7, ("vless-b", "vless-a"))]
+
+    request = set_user_speeds_request(entries)
+
+    assert _layout(service_pb2.SpeedEntry)["inbound_tags"] == 5
+    assert request.SerializeToString(deterministic=True) == speed_contract.SetUserSpeedsRequest(
+        entries=[
+            speed_contract.SpeedEntry(email="12", down_bps=10_000_000, revision=7, inbound_tags=["vless-b", "vless-a"])
+        ]
+    ).SerializeToString(deterministic=True)
 
 
 @needs_bridge

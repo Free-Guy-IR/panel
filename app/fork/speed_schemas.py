@@ -7,6 +7,9 @@ from app.fork.models.speed import MAX_LEVEL_MBPS, CapState
 
 LevelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)]
 Mbps = Annotated[int, Field(strict=True, ge=1, le=MAX_LEVEL_MBPS)]
+NodeId = Annotated[int, Field(strict=True, ge=1)]
+InboundTag = Annotated[str, StringConstraints(min_length=1, max_length=256)]
+MAX_SCOPE_ITEMS = 1000
 
 
 class SpeedLevelPayload(BaseModel):
@@ -32,10 +35,23 @@ class SpeedLevelsResponse(BaseModel):
     max_levels: int
 
 
+class SpeedScopePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_ids: Annotated[list[NodeId], Field(min_length=1, max_length=MAX_SCOPE_ITEMS)] | None = None
+    inbound_tags: Annotated[list[InboundTag], Field(min_length=1, max_length=MAX_SCOPE_ITEMS)] | None = None
+
+
 class UserSpeedLevelPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     level_id: Annotated[int, Field(strict=True, ge=1)] | None
+    scope: SpeedScopePayload | None = None
+
+
+class SpeedScopeResponse(BaseModel):
+    node_ids: list[int] | None
+    inbound_tags: list[str] | None
 
 
 class SpeedLevelRef(BaseModel):
@@ -58,4 +74,5 @@ class UserSpeedResponse(BaseModel):
     down_mbps: int | None
     up_mbps: int | None
     cap_revision: int | None
+    scope: SpeedScopeResponse | None
     per_node: list[NodeCapStateResponse]

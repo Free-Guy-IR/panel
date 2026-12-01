@@ -21,7 +21,13 @@ from config import database_settings
 ROOT = Path(__file__).resolve().parents[2]
 VERSIONS = ROOT / "app" / "db" / "migrations" / "versions"
 PREVIOUS_HEAD = "630e70c7172b"
-SPEED_TABLES = ("fork_speed_level", "fork_user_speed_assignment", "fork_node_cap_status", "fork_speed_commit_counter")
+SPEED_TABLES = (
+    "fork_speed_level",
+    "fork_user_speed_assignment",
+    "fork_user_speed_node",
+    "fork_node_cap_status",
+    "fork_speed_commit_counter",
+)
 GITHUB_MODE = os.getenv("TEST_FROM", "local").lower() != "local"
 
 
@@ -123,6 +129,8 @@ def test_upgrade_then_downgrade_leaves_a_migrated_sqlite_schema_identical(tmp_pa
             assert keys == {
                 ("fork_user_speed_assignment", ("user_id",)): ("users", "CASCADE"),
                 ("fork_user_speed_assignment", ("level_id",)): ("fork_speed_level", "RESTRICT"),
+                ("fork_user_speed_node", ("user_id",)): ("fork_user_speed_assignment", "CASCADE"),
+                ("fork_user_speed_node", ("node_id",)): ("nodes", "CASCADE"),
                 ("fork_node_cap_status", ("node_id",)): ("nodes", "CASCADE"),
                 ("fork_node_cap_status", ("user_id",)): ("users", "CASCADE"),
             }

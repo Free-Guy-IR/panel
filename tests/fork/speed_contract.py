@@ -24,6 +24,7 @@ def _build_pool() -> descriptor_pool.DescriptorPool:
             ("down_bps", 2, _FIELD.TYPE_UINT64, optional, ""),
             ("up_bps", 3, _FIELD.TYPE_UINT64, optional, ""),
             ("revision", 4, _FIELD.TYPE_UINT64, optional, ""),
+            ("inbound_tags", 5, _FIELD.TYPE_STRING, repeated, ""),
         ],
     )
     _message(

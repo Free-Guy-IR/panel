@@ -2,11 +2,13 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.manager import core_manager
 from app.db import AsyncSession, get_db
 from app.db.base import begin_immediate_if_sqlite
+from app.db.models import Node
 from app.fork.crud import speed as speed_crud
 from app.fork.crud.user_locks import lock_user_rows
 from app.fork.models.speed import MAX_SPEED_LEVELS, SpeedLevel
@@ -17,6 +19,8 @@ from app.fork.speed_schemas import (
     SpeedLevelRef,
     SpeedLevelResponse,
     SpeedLevelsResponse,
+    SpeedScopePayload,
+    SpeedScopeResponse,
     UserSpeedLevelPayload,
     UserSpeedResponse,
 )
@@ -35,6 +39,8 @@ LEVEL_NOT_FOUND = "Speed level not found"
 TOO_MANY_LEVELS = f"At most {MAX_SPEED_LEVELS} speed levels can exist"
 NAME_TAKEN = "A speed level with this name already exists"
 LEVEL_REMOVED = "The speed level was removed while it was being assigned"
+NODE_NOT_FOUND = "Node not found"
+UNKNOWN_INBOUND_TAG = "Unknown inbound tag"
 
 
 async def may_list_levels(admin: AdminDetails = Depends(get_current)) -> AdminDetails:
@@ -84,6 +90,34 @@ async def _core_reach() -> dict[int, speed_crud.CoreReach]:
     }
 
 
+def _scope_response(scope: speed_crud.Scope | None) -> SpeedScopeResponse | None:
+    if scope is None:
+        return None
+    return SpeedScopeResponse(
+        node_ids=sorted(scope.nodes) if scope.nodes is not None else None,
+        inbound_tags=list(scope.inbound_tags) or None,
+    )
+
+
+async def _requested_scope(db: AsyncSession, scope: SpeedScopePayload | None) -> speed_crud.Scope:
+    if scope is None:
+        return speed_crud.EVERYWHERE
+    nodes = None
+    if scope.node_ids is not None:
+        nodes = frozenset(scope.node_ids)
+        found = set((await db.execute(select(Node.id).where(Node.id.in_(sorted(nodes))))).scalars().all())
+        missing = sorted(nodes - found)
+        if missing:
+            await _refuse(db, status.HTTP_404_NOT_FOUND, f"{NODE_NOT_FOUND}: {', '.join(map(str, missing))}")
+    tags = speed_crud.entry_points(scope.inbound_tags)
+    if tags:
+        known = set(await core_manager.get_inbounds())
+        unknown = [tag for tag in tags if tag not in known]
+        if unknown:
+            await _refuse(db, status.HTTP_400_BAD_REQUEST, f"{UNKNOWN_INBOUND_TAG}: {', '.join(unknown)}")
+    return speed_crud.Scope(nodes, tags)
+
+
 async def _user_speed(db: AsyncSession, username: str, user_id: int) -> UserSpeedResponse:
     view = await speed_crud.user_cap_view(db, user_id, await _core_reach())
     level = view.level
@@ -93,6 +127,7 @@ async def _user_speed(db: AsyncSession, username: str, user_id: int) -> UserSpee
         down_mbps=level.down_mbps if level is not None else None,
         up_mbps=level.up_mbps if level is not None else None,
         cap_revision=view.cap_revision,
+        scope=_scope_response(view.scope),
         per_node=[
             NodeCapStateResponse(
                 node_id=node.node_id,
@@ -211,6 +246,7 @@ async def assign_speed_level(
         scope_action="update",
     )
     user_id, name = db_user.id, db_user.username
+    scope = await _requested_scope(db, payload.scope) if payload.level_id is not None else speed_crud.EVERYWHERE
     await begin_immediate_if_sqlite(db)
     await lock_user_rows(db, [user_id])
     level = None
@@ -219,7 +255,7 @@ async def assign_speed_level(
         if level is None:
             await _refuse(db, status.HTTP_404_NOT_FOUND, LEVEL_NOT_FOUND)
     try:
-        entries = await speed_crud.assign_level(db, user_id, level)
+        entries = await speed_crud.assign_level(db, user_id, level, scope)
         await db.commit()
     except LookupError:
         await _refuse(db, status.HTTP_404_NOT_FOUND, LEVEL_NOT_FOUND)

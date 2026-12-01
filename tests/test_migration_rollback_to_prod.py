@@ -34,6 +34,7 @@ RELEASE_ONLY_TABLES = {
     "node_retirements",
     "fork_speed_level",
     "fork_user_speed_assignment",
+    "fork_user_speed_node",
     "fork_node_cap_status",
     "fork_speed_commit_counter",
 }

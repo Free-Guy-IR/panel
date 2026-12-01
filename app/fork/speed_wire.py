@@ -15,10 +15,17 @@ class SpeedEntry:
     down_bps: int
     up_bps: int
     revision: int
+    inbound_tags: tuple[str, ...] = ()
+    nodes: frozenset[int] | None = None
 
     @property
     def clears(self) -> bool:
         return self.down_bps == 0 and self.up_bps == 0
+
+    def for_node(self, node_id: int) -> SpeedEntry:
+        if self.nodes is None or node_id in self.nodes:
+            return SpeedEntry(self.email, self.down_bps, self.up_bps, self.revision, self.inbound_tags)
+        return SpeedEntry(self.email, 0, 0, self.revision)
 
 
 def mbps_to_bps(mbps: int | None) -> int:
@@ -33,14 +40,20 @@ def bridge_speaks_speed_caps() -> bool:
     return all(hasattr(service_pb2, name) for name in BRIDGE_SPEED_MESSAGES)
 
 
+def bridge_speaks_entry_points() -> bool:
+    return bridge_speaks_speed_caps() and "inbound_tags" in service_pb2.SpeedEntry.DESCRIPTOR.fields_by_name
+
+
+def _wire_entry(entry: SpeedEntry):
+    fields = {"email": entry.email, "down_bps": entry.down_bps, "up_bps": entry.up_bps, "revision": entry.revision}
+    if entry.inbound_tags:
+        fields["inbound_tags"] = list(entry.inbound_tags)
+    return service_pb2.SpeedEntry(**fields)
+
+
 def set_user_speeds_request(entries: Iterable[SpeedEntry], *, replace_all: bool = False, snapshot_revision: int = 0):
     return service_pb2.SetUserSpeedsRequest(
-        entries=[
-            service_pb2.SpeedEntry(
-                email=entry.email, down_bps=entry.down_bps, up_bps=entry.up_bps, revision=entry.revision
-            )
-            for entry in entries
-        ],
+        entries=[_wire_entry(entry) for entry in entries],
         replace_all=replace_all,
         snapshot_revision=snapshot_revision,
     )

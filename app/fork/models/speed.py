@@ -1,7 +1,19 @@
 from datetime import UTC, datetime as dt
 from enum import StrEnum
 
-from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, Integer, String
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Table,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -53,6 +65,22 @@ class UserSpeedAssignment(Base):
     )
     cap_revision: Mapped[int] = mapped_column(BigInteger)
     assigned_at: Mapped[dt] = mapped_column(DateTime(timezone=True), default_factory=_now)
+    nodes_limited: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    inbound_tags: Mapped[list[str] | None] = mapped_column(JSON(none_as_null=True), default=None)
+
+
+user_speed_nodes = Table(
+    "fork_user_speed_node",
+    Base.metadata,
+    Column(
+        "user_id",
+        SqliteCompatibleBigInteger,
+        ForeignKey("fork_user_speed_assignment.user_id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("node_id", SqliteCompatibleBigInteger, ForeignKey("nodes.id", ondelete="CASCADE"), primary_key=True),
+    Index("ix_fork_user_speed_node_node_id", "node_id"),
+)
 
 
 class PerNodeCapStatus(Base):

@@ -12,7 +12,12 @@ from app.fork.crud.speed import DeliveryResult, Outcome
 from app.fork.operation.node_connect_generation import connect_generation
 from app.fork.operation.node_extras import _connect_lock
 from app.fork.operation.node_messages import describe_error
-from app.fork.speed_wire import SpeedEntry, bridge_speaks_speed_caps, set_user_speeds_request
+from app.fork.speed_wire import (
+    SpeedEntry,
+    bridge_speaks_entry_points,
+    bridge_speaks_speed_caps,
+    set_user_speeds_request,
+)
 from app.node import node_manager
 from app.utils.logger import get_logger
 from config import runtime_settings
@@ -23,6 +28,7 @@ PENDING_ROUNDS = 20
 RECONCILE_INTERVAL_SECONDS = 300.0
 HEAL_SPACING_SECONDS = 10.0
 NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
+NO_ENTRY_POINT_SUPPORT = "this panel's node bridge cannot limit a cap to entry points yet"
 
 logger = get_logger("speed-caps")
 
@@ -226,7 +232,19 @@ async def _ahead(node_id: int, response) -> bool:
     return True
 
 
+async def _sendable(node_id: int, entries: Sequence[SpeedEntry]) -> list[SpeedEntry]:
+    if bridge_speaks_entry_points():
+        return list(entries)
+    held_back = [entry for entry in entries if entry.inbound_tags]
+    if held_back:
+        await _record(node_id, _outcomes(held_back, DeliveryResult.unsupported, NO_ENTRY_POINT_SUPPORT))
+    return [entry for entry in entries if not entry.inbound_tags]
+
+
 async def _deliver(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> DeliveryResult:
+    entries = await _sendable(node_id, entries)
+    if not entries:
+        return DeliveryResult.accepted
     try:
         response = await send_set_user_speeds(pg_node, entries)
     except SpeedCapUnsupported as exc:
@@ -257,7 +275,7 @@ async def _heal(node_id: int, pg_node) -> DeliveryResult:
     _state.healed_at[node_id] = monotonic()
     async with _state.database, GetDB() as db:
         await begin_immediate_if_sqlite(db)
-        snapshot_revision, entries = await speed_crud.healing_snapshot(db, high_water)
+        snapshot_revision, entries = await speed_crud.healing_snapshot(db, high_water, node_id)
         await db.commit()
     result = await _replace_all(node_id, pg_node, snapshot_revision, entries)
     if result == DeliveryResult.transient:
@@ -267,11 +285,12 @@ async def _heal(node_id: int, pg_node) -> DeliveryResult:
 
 async def _send_snapshot(node_id: int, pg_node) -> DeliveryResult:
     async with _state.database, GetDB() as db:
-        snapshot_revision, entries = await speed_crud.speed_snapshot(db)
+        snapshot_revision, entries = await speed_crud.speed_snapshot(db, node_id)
     return await _replace_all(node_id, pg_node, snapshot_revision, entries)
 
 
 async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: Sequence[SpeedEntry]) -> DeliveryResult:
+    entries = await _sendable(node_id, entries)
     try:
         response = await send_set_user_speeds(pg_node, entries, replace_all=True, snapshot_revision=snapshot_revision)
     except SpeedCapUnsupported as exc:
@@ -298,6 +317,7 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
 async def _push_node(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> None:
     if not await _healthy(pg_node):
         return
+    entries = [entry.for_node(node_id) for entry in entries]
     async with _state.lock(node_id):
         if _state.known_unsupported(node_id):
             await _record(

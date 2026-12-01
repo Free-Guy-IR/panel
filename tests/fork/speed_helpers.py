@@ -96,33 +96,42 @@ SPEED_MESSAGES = ("SpeedEntry", "SetUserSpeedsRequest", "SpeedRejection", "SetUs
 
 
 def use_contract_messages(monkeypatch) -> None:
-    if all(hasattr(service_pb2, name) for name in SPEED_MESSAGES):
+    if all(hasattr(service_pb2, name) for name in SPEED_MESSAGES) and (
+        "inbound_tags" in service_pb2.SpeedEntry.DESCRIPTOR.fields_by_name
+    ):
         return
     for name in SPEED_MESSAGES:
         monkeypatch.setattr(service_pb2, name, getattr(speed_contract, name), raising=False)
 
 
+def _five(entry) -> tuple[str, int, int, int, tuple[str, ...]]:
+    email, down, up, revision, *rest = entry
+    return email, down, up, revision, tuple(sorted(rest[0])) if rest else ()
+
+
 class NodeModel:
     def __init__(self, floor: int = 0):
-        self.caps: dict[str, tuple[int, int, int]] = {}
+        self.caps: dict[str, tuple[int, int, int, tuple[str, ...]]] = {}
         self.floor = floor
 
-    def enforcing(self, email: str) -> tuple[int, int]:
+    def enforcing(self, email: str) -> tuple[int, int, tuple[str, ...]]:
         held = self.caps.get(email)
-        return held[:2] if held is not None else (0, 0)
+        return (held[0], held[1], held[3]) if held is not None else (0, 0, ())
 
     def _stale(self, entries) -> list[str]:
-        return [email for email, down, up, _ in entries if self.enforcing(email) != (down, up)]
+        return [email for email, down, up, _, tags in entries if self.enforcing(email) != (down, up, tags)]
 
     def diff(self, entries) -> list[str]:
-        for email, down, up, revision in entries:
+        entries = [_five(entry) for entry in entries]
+        for email, down, up, revision, tags in entries:
             held = self.caps.get(email)
             if revision <= max(self.floor, held[2] if held else 0):
                 continue
-            self.caps[email] = (down, up, revision)
+            self.caps[email] = (down, up, revision, tags)
         return self._stale(entries)
 
     def replace_all(self, entries, snapshot_revision: int) -> list[str]:
+        entries = [_five(entry) for entry in entries]
         if snapshot_revision < self.floor:
             return self._stale(entries)
         listed = {entry[0] for entry in entries}
@@ -130,10 +139,10 @@ class NodeModel:
             email for email, held in self.caps.items() if email not in listed and held[2] <= snapshot_revision
         ]:
             del self.caps[email]
-        for email, down, up, revision in entries:
+        for email, down, up, revision, tags in entries:
             held = self.caps.get(email)
             if held is None or held[2] <= snapshot_revision or revision > held[2]:
-                self.caps[email] = (down, up, max(revision, snapshot_revision))
+                self.caps[email] = (down, up, max(revision, snapshot_revision), tags)
         self.floor = snapshot_revision
         for email in [email for email, held in self.caps.items() if held[:2] == (0, 0) and held[2] <= self.floor]:
             del self.caps[email]
@@ -149,6 +158,9 @@ class NodeModel:
     def enforced(self) -> dict[str, tuple[int, int]]:
         return {email: held[:2] for email, held in self.caps.items() if held[:2] != (0, 0)}
 
+    def scoped(self) -> dict[str, tuple[int, int, tuple[str, ...]]]:
+        return {email: (held[0], held[1], held[3]) for email, held in self.caps.items() if held[:2] != (0, 0)}
+
 
 class SpeedNode:
     def __init__(
@@ -162,6 +174,7 @@ class SpeedNode:
         self.health = Health.HEALTHY
         self.model = model or NodeModel()
         self.requests: list[tuple[list[tuple[str, int, int, int]], bool, int]] = []
+        self.tags: list[dict[str, tuple[str, ...]]] = []
 
     async def get_health(self):
         return self.health
@@ -173,6 +186,11 @@ class SpeedNode:
             raise self.error
         entries = [(entry.email, entry.down_bps, entry.up_bps, entry.revision) for entry in request.entries]
         self.requests.append((entries, request.replace_all, request.snapshot_revision))
+        tagged = [
+            (entry.email, entry.down_bps, entry.up_bps, entry.revision, tuple(getattr(entry, "inbound_tags", ())))
+            for entry in request.entries
+        ]
+        self.tags.append({email: tags for email, _, _, _, tags in tagged})
         if self.answer_nothing > 0:
             self.answer_nothing -= 1
             return None
@@ -182,7 +200,7 @@ class SpeedNode:
         for email, _, _, revision in entries:
             if not email or revision == 0:
                 refused.setdefault(email, "an entry needs an email and a revision above zero")
-        applicable = [entry for entry in entries if entry[0] not in refused]
+        applicable = [entry for entry in tagged if entry[0] not in refused]
         if request.replace_all:
             stale = self.model.replace_all(applicable, request.snapshot_revision)
         else:

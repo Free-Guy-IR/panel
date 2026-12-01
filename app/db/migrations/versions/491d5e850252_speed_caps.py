@@ -39,6 +39,8 @@ def upgrade() -> None:
         sa.Column("level_id", SqliteCompatibleBigInteger(), nullable=False),
         sa.Column("cap_revision", sa.BigInteger(), nullable=False),
         sa.Column("assigned_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("nodes_limited", sa.Boolean(), server_default="0", nullable=False),
+        sa.Column("inbound_tags", sa.JSON(none_as_null=True), nullable=True),
         sa.ForeignKeyConstraint(
             ["user_id"], ["users.id"], name="fk_fork_user_speed_assignment_user_id_users", ondelete="CASCADE"
         ),
@@ -51,6 +53,22 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("user_id", name="pk_fork_user_speed_assignment"),
     )
     op.create_index("ix_fork_user_speed_assignment_level_id", "fork_user_speed_assignment", ["level_id"])
+    op.create_table(
+        "fork_user_speed_node",
+        sa.Column("user_id", SqliteCompatibleBigInteger(), nullable=False),
+        sa.Column("node_id", SqliteCompatibleBigInteger(), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["user_id"],
+            ["fork_user_speed_assignment.user_id"],
+            name="fk_fork_user_speed_node_user_id_fork_user_speed_assignment",
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["node_id"], ["nodes.id"], name="fk_fork_user_speed_node_node_id_nodes", ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("user_id", "node_id", name="pk_fork_user_speed_node"),
+    )
+    op.create_index("ix_fork_user_speed_node_node_id", "fork_user_speed_node", ["node_id"])
     op.create_table(
         "fork_node_cap_status",
         sa.Column("node_id", SqliteCompatibleBigInteger(), autoincrement=False, nullable=False),
@@ -124,5 +142,6 @@ def downgrade() -> None:
         _refuse_while_caps_are_held()
     op.drop_table("fork_speed_commit_counter")
     op.drop_table("fork_node_cap_status")
+    op.drop_table("fork_user_speed_node")
     op.drop_table("fork_user_speed_assignment")
     op.drop_table("fork_speed_level")

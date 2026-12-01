@@ -81,9 +81,16 @@ REVISION_OBJECTS = (
     ),
     (
         "491d5e850252",
-        ("fork_speed_level", "fork_user_speed_assignment", "fork_node_cap_status", "fork_speed_commit_counter"),
+        (
+            "fork_speed_level",
+            "fork_user_speed_assignment",
+            "fork_user_speed_node",
+            "fork_node_cap_status",
+            "fork_speed_commit_counter",
+        ),
         (
             ("fork_user_speed_assignment", "ix_fork_user_speed_assignment_level_id", ("level_id",)),
+            ("fork_user_speed_node", "ix_fork_user_speed_node_node_id", ("node_id",)),
             ("fork_node_cap_status", "ix_fork_node_cap_status_user_id", ("user_id",)),
         ),
     ),

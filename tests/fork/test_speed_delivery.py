@@ -267,8 +267,8 @@ async def test_the_snapshot_reads_the_counter_before_the_assignments(fleet, monk
     async with concurrent_sessions() as sessions:
 
         def a_cap_commits_right_after_the_first_read(name):
-            async def read(db):
-                value = await originals[name](db)
+            async def read(db, *args):
+                value = await originals[name](db, *args)
                 if not late_entries:
                     async with sessions() as other:
                         late_entries.extend(await speed_crud.assign_level(other, late, level))
@@ -280,7 +280,7 @@ async def test_the_snapshot_reads_the_counter_before_the_assignments(fleet, monk
         for name in originals:
             monkeypatch.setattr(speed_crud, name, a_cap_commits_right_after_the_first_read(name))
         async with sessions() as db:
-            snapshot_revision, entries = await speed_crud.speed_snapshot(db)
+            snapshot_revision, entries = await speed_crud.speed_snapshot(db, 1)
 
     late_entry = late_entries[0]
     assert snapshot_revision < late_entry.revision
@@ -537,7 +537,7 @@ async def test_an_equal_revision_holding_other_caps_is_stale_and_healed_before_i
     fleet.reconciled(node_id)
     records = _spy_records(monkeypatch)
     collision = await _counter() + 1
-    node.model.caps[str(user_id)] = (50_000_000, 0, collision)
+    node.model.caps[str(user_id)] = (50_000_000, 0, collision, ())
 
     entries = await _assign(user_id, await _level(fleet, 10))
     assert entries[0].revision == collision
