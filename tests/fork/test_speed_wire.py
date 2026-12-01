@@ -2,10 +2,12 @@ import pytest
 from google.protobuf.unknown_fields import UnknownFieldSet
 from PasarGuardNodeBridge.common import service_pb2
 
+from app.fork.crud import speed as speed_crud
 from app.fork.operation import speed_push
 from app.fork.speed_wire import SpeedEntry, mbps_to_bps, set_user_speeds_request, speed_email
 from app.node.user import _serialize_user_for_node
 from tests.fork import speed_contract
+from tests.fork.speed_helpers import use_contract_messages
 
 UINT64_MAX = 2**64 - 1
 NODE_AND_CORE_VECTOR = bytes.fromhex(
@@ -159,3 +161,22 @@ def test_a_megabit_is_a_million_bits():
 @pytest.mark.parametrize("user_id", [1, 42, 9_007_199_254_740_993])
 def test_the_entry_email_is_the_node_user_email(user_id):
     assert speed_email(user_id) == _serialize_user_for_node(user_id, {}).email == str(user_id)
+
+
+def test_a_scope_without_entry_points_sends_an_empty_tag_list_and_never_an_empty_tag(monkeypatch):
+    use_contract_messages(monkeypatch)
+    everywhere = speed_crud.cap_entry(12, 7, 10, None)
+    elsewhere = speed_crud.cap_entry(13, 8, 10, None, speed_crud.Scope(frozenset({99}), ("vless-a",))).for_node(1)
+    scoped = speed_crud.cap_entry(14, 9, 10, None, speed_crud.Scope(None, ("vless-a",)))
+
+    request = set_user_speeds_request([everywhere, elsewhere, scoped])
+
+    assert [list(entry.inbound_tags) for entry in request.entries] == [[], [], ["vless-a"]]
+    assert request.SerializeToString(deterministic=True) == speed_contract.SetUserSpeedsRequest(
+        entries=[
+            speed_contract.SpeedEntry(email="12", down_bps=10_000_000, revision=7),
+            speed_contract.SpeedEntry(email="13", revision=8),
+            speed_contract.SpeedEntry(email="14", down_bps=10_000_000, revision=9, inbound_tags=["vless-a"]),
+        ]
+    ).SerializeToString(deterministic=True)
+    assert all("" not in entry.inbound_tags for entry in request.entries)

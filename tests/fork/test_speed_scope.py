@@ -163,6 +163,7 @@ async def test_a_scoped_push_caps_the_chosen_nodes_and_clears_the_rest(fleet):
     assert nodes[chosen].requests == [([(email, 10_000_000, 0, revision)], False, 0)]
     assert nodes[chosen].tags == [{email: ("a", "b")}]
     assert nodes[other].requests == [([(email, 0, 0, revision)], False, 0)]
+    assert nodes[other].tags == [{email: ()}]
     assert nodes[chosen].model.scoped() == {email: (10_000_000, 0, ("a", "b"))}
     assert nodes[other].model.scoped() == {}
     states = await _states([chosen, other], [user_id])
