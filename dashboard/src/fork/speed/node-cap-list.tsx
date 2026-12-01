@@ -1,0 +1,93 @@
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
+import { cn } from '@/lib/utils'
+import dayjs from 'dayjs'
+import { AlertTriangle, CheckCircle2, CircleSlash, Clock, type LucideIcon } from 'lucide-react'
+import { useTranslation } from 'react-i18next'
+import { nodeCapTone, uncappedBackends, type NodeCapStatus, type NodeCapTone } from './speed-cap'
+import { reasonText, stateLabel } from './speed-messages'
+
+const TONE_CLASSES: Record<NodeCapTone, string> = {
+  applied: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
+  not_applied: 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-400',
+  not_supported: 'border-destructive/40 bg-destructive/10 text-destructive',
+}
+
+const TONE_ICONS: Record<NodeCapTone, LucideIcon> = {
+  applied: CheckCircle2,
+  not_applied: Clock,
+  not_supported: CircleSlash,
+}
+
+export function UncappedWarning({ backends }: { backends: string[] }) {
+  const { t } = useTranslation()
+  if (!backends.length) return null
+  return (
+    <Alert className="border-amber-500/50 bg-amber-500/10">
+      <AlertTitle className="flex flex-wrap items-center gap-1.5 text-sm leading-relaxed">
+        <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <span>{t('settings.speedLevels.uncappedWarning')}:</span>
+        <bdi dir="ltr" className="font-mono text-xs">
+          {backends.join(', ')}
+        </bdi>
+      </AlertTitle>
+      <AlertDescription className="text-muted-foreground text-xs">{t('settings.speedLevels.uncappedHint')}</AlertDescription>
+    </Alert>
+  )
+}
+
+export function NodeCapList({ perNode, levelAssigned }: { perNode: NodeCapStatus[]; levelAssigned: boolean }) {
+  const { t } = useTranslation()
+  if (!perNode.length) {
+    return levelAssigned ? <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.noNodes')}</p> : null
+  }
+  return (
+    <div className="space-y-3">
+      {levelAssigned ? <UncappedWarning backends={uncappedBackends(perNode)} /> : <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.removalPending')}</p>}
+      <ul className="divide-y rounded-md border">
+        {perNode.map(node => {
+          const tone = nodeCapTone(node.state)
+          const Icon = TONE_ICONS[tone]
+          const reason = reasonText(t, node.reason)
+          return (
+            <li key={node.node_id} className="flex flex-col gap-2 p-3 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0 space-y-1">
+                <div className="flex items-center gap-2">
+                  <bdi className="truncate text-sm font-medium">{node.node_name}</bdi>
+                  <bdi className="text-muted-foreground/70 font-mono text-[10px]">#{node.node_id}</bdi>
+                </div>
+                {reason && (
+                  <p className="text-muted-foreground text-xs leading-relaxed">
+                    <bdi>{reason}</bdi>
+                  </p>
+                )}
+                {levelAssigned && node.uncapped_backends.length > 0 && (
+                  <p className="text-xs text-amber-700 dark:text-amber-400">
+                    {t('settings.speedLevels.nodeUncapped')}:{' '}
+                    <bdi dir="ltr" className="font-mono">
+                      {node.uncapped_backends.join(', ')}
+                    </bdi>
+                  </p>
+                )}
+              </div>
+              <div className="flex shrink-0 flex-col items-start gap-1 sm:items-end">
+                <Badge variant="outline" className={cn('gap-1 font-medium', TONE_CLASSES[tone])}>
+                  <Icon className="h-3 w-3" />
+                  {stateLabel(t, tone)}
+                </Badge>
+                {node.confirmed_at && (
+                  <span className="text-muted-foreground text-[10px]">
+                    {t('settings.speedLevels.user.confirmedAt')}{' '}
+                    <bdi dir="ltr" className="tabular-nums">
+                      {dayjs(node.confirmed_at).format('YYYY-MM-DD HH:mm')}
+                    </bdi>
+                  </span>
+                )}
+              </div>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}

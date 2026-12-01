@@ -347,6 +347,88 @@
       "expiredUsers": {
         "selectInactiveDate": "Select a cutoff date. Accounts match when both their last connection and their last edit or renewal are before it; for either one that never happened, the account's creation date is used."
       }
+    },
+    "speedLevels": {
+      "title": "Speed levels",
+      "description": "Named speed caps. Put a user on a level to cap that user's download, and upload when the level sets it, on every node.",
+      "coverage": "Caps apply to connections served by Xray cores (VLESS, VMess, Trojan and Shadowsocks). Connections through sing-box (Hysteria2 included), WireGuard, OpenVPN, L2TP and MTProto are not capped.",
+      "perNodeNote": "Each node enforces the cap on its own, so a user connected to two nodes at once can reach up to twice the cap.",
+      "count": "{{used}} of {{max}} levels",
+      "create": "New level",
+      "limitReached": "No more levels can be added: the limit is {{max}}.",
+      "empty": "No speed levels yet.",
+      "loadError": "Could not load the speed levels.",
+      "noListPermission": "Viewing speed levels needs permission to read nodes or users.",
+      "mbps": "{{value}} Mbit/s",
+      "createSuccess": "Speed level created",
+      "editSuccess": "Speed level updated",
+      "deleteSuccess": "Speed level removed",
+      "deleteTitle": "Remove speed level",
+      "deleteConfirm": "This level will be removed:",
+      "columns": {
+        "download": "Download",
+        "upload": "Upload"
+      },
+      "form": {
+        "createTitle": "New speed level",
+        "editTitle": "Edit speed level",
+        "namePlaceholder": "For example 10 Mbit/s",
+        "download": "Download cap (Mbit/s)",
+        "upload": "Upload cap (Mbit/s)",
+        "uploadHint": "Leave empty to keep upload unlimited. Changes reach every user on the level within a minute, without disconnecting anyone."
+      },
+      "errors": {
+        "nameRequired": "Enter a name.",
+        "nameTooLong": "The name can be at most {{max}} characters.",
+        "nameTaken": "Another level already has this name.",
+        "mbpsRequired": "Enter the download cap.",
+        "mbpsNotInteger": "Enter a whole number of Mbit/s.",
+        "mbpsOutOfRange": "Enter a value from {{min}} to {{max}} Mbit/s.",
+        "tooManyLevels": "At most {{max}} speed levels can exist.",
+        "inUse_one": "{{count}} user uses this level",
+        "inUse_other": "{{count}} users use this level",
+        "inUseHint": "Move them to another level or to no limit first.",
+        "levelRemoved": "The level was deleted meanwhile. Refresh and pick another one.",
+        "levelNotFound": "This speed level no longer exists.",
+        "userNotFound": "No user has this username.",
+        "notFound": "Not found.",
+        "forbidden": "You do not have permission for this.",
+        "invalid": "The server did not accept these values.",
+        "conflict": "The server refused the change.",
+        "unknown": "Something went wrong. Try again."
+      },
+      "state": {
+        "applied": "Applied",
+        "notApplied": "Not applied",
+        "notSupported": "Not supported"
+      },
+      "reason": {
+        "nodeNotConnected": "The node is not connected",
+        "notConfirmed": "The node has not confirmed this cap yet",
+        "removalPending": "Removing the cap has not reached this node yet",
+        "mainCore": "The node's main core is {{core}}, which cannot cap speed"
+      },
+      "uncappedWarning": "Caps are not enforced on these cores",
+      "uncappedHint": "The user reaches inbounds of these cores through an active group, and traffic through them is not capped.",
+      "nodeUncapped": "Uncapped here",
+      "user": {
+        "title": "A user's speed level",
+        "description": "Look up a user to see or change their level and the nodes where the cap is in force.",
+        "usernamePlaceholder": "Enter a username",
+        "current": "Current level",
+        "level": "Speed level",
+        "noLimit": "No limit",
+        "saved": "The user's speed level was changed",
+        "noAssignPermission": "Changing a user's level needs permission to update users.",
+        "noReadPermission": "Viewing a user's speed needs permission to read users.",
+        "nodes": "Status on each node",
+        "noNodes": "There are no nodes.",
+        "removalPending": "The cap was removed; these nodes have not confirmed the removal yet.",
+        "confirmedAt": "Confirmed"
+      }
+    },
+    "speed-levels": {
+      "title": "Speed levels"
     }
   }
 }

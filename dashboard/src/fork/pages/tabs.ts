@@ -1,4 +1,4 @@
-import { ListChecks, ShieldAlert, ShieldCheck, Users, type LucideIcon } from 'lucide-react'
+import { Gauge, ListChecks, ShieldAlert, ShieldCheck, Users, type LucideIcon } from 'lucide-react'
 import { extraNavItems, registerNavItem, type ForkNavItem } from '../registry'
 
 export type ForkPageTab = {
@@ -11,6 +11,7 @@ export type ForkPageTab = {
 registerNavItem('settings', { id: 'connection-limit', label: 'settings.connectionLimit.title', icon: Users, url: '/settings/connection-limit' })
 registerNavItem('settings', { id: 'connection-limit-review', label: 'settings.connectionLimit.review.navTitle', icon: ListChecks, url: '/settings/connection-limit/review' })
 registerNavItem('settings', { id: 'connection-limit-violations', label: 'settings.connectionLimit.violations.navTitle', icon: ShieldAlert, url: '/settings/connection-limit/violations' })
+registerNavItem('settings', { id: 'speed-levels', label: 'settings.speedLevels.title', icon: Gauge, url: '/settings/speed-levels' })
 registerNavItem('bulk', {
   id: 'l2tp',
   label: 'bulk.l2tpActivate',
