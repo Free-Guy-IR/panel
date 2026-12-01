@@ -20,12 +20,21 @@ def _pins() -> dict[str, str]:
     return pins
 
 
-def test_every_dashboard_kit_is_pinned_to_a_full_commit():
+def _dashboard_kits() -> set[str]:
     package = json.loads((ROOT / "dashboard" / "package.json").read_text(encoding="utf-8"))
     dependencies = {**package.get("dependencies", {}), **package.get("devDependencies", {})}
-    kits = {spec.removeprefix("file:../../") for spec in dependencies.values() if spec.startswith("file:../../")}
+    return {spec.removeprefix("file:../../") for spec in dependencies.values() if spec.startswith("file:../../")}
+
+
+def _resolved_kits() -> set[str]:
+    lock = (ROOT / "dashboard" / "bun.lock").read_text(encoding="utf-8")
+    return set(re.findall(r'"@pasarguard/[a-z0-9-]+@file:\.\./\.\./([a-z0-9-]+)"', lock))
+
+
+def test_every_dashboard_kit_is_pinned_to_a_full_commit():
     pins = _pins()
-    assert set(pins) == kits
+    assert _dashboard_kits() <= _resolved_kits()
+    assert set(pins) == _resolved_kits()
     for kit, ref in pins.items():
         assert re.fullmatch(r"[0-9a-f]{40}", ref), (kit, ref)
 
