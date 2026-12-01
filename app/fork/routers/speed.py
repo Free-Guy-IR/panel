@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from app.core.manager import core_manager
 from app.db import AsyncSession, get_db
 from app.db.base import begin_immediate_if_sqlite
-from app.db.models import Node
+from app.db.models import CoreType, Node
 from app.fork.crud import speed as speed_crud
 from app.fork.crud.user_locks import lock_user_rows
 from app.fork.models.speed import MAX_SPEED_LEVELS, SpeedLevel
@@ -83,9 +83,15 @@ async def _refuse(db: AsyncSession, code: int, detail: str):
     raise HTTPException(status_code=code, detail=detail)
 
 
+def _xray_wireguard_tags(core) -> frozenset[str]:
+    if core.type != CoreType.xray:
+        return frozenset()
+    return frozenset(tag for tag, inbound in core.inbounds_by_tag.items() if inbound.get("protocol") == "wireguard")
+
+
 async def _core_reach() -> dict[int, speed_crud.CoreReach]:
     return {
-        core_id: speed_crud.CoreReach(core.type, frozenset(core.inbounds))
+        core_id: speed_crud.CoreReach(core.type, frozenset(core.inbounds), _xray_wireguard_tags(core))
         for core_id, core in (await core_manager.get_cores()).items()
     }
 

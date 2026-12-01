@@ -6,9 +6,11 @@ from fastapi import status
 from sqlalchemy import update
 
 from app.db.crud.node import create_node as db_create_node
-from app.db.models import Node, NodeStatus
+from app.db.models import CoreType, Node, NodeStatus
+from app.fork.crud import speed as speed_crud
 from app.fork.operation import speed_push
 from app.models.node import NodeCreate
+from app.utils.crypto import generate_wireguard_keypair
 from tests.api import TestSession, client
 from tests.api.helpers import auth_headers, create_core, create_group, create_user, delete_user, unique_name
 from tests.api.test_bulk_delete_entities import (
@@ -17,6 +19,8 @@ from tests.api.test_bulk_delete_entities import (
     delete_group_if_present,
     node_create_payload,
 )
+from tests.api.test_next_plan_renewal_vs_group_gaining_entitled_inbound import _l2tp_core
+from tests.api.test_xray_wireguard import wireguard_config
 from tests.fork.speed_helpers import assign, create_level, delete_level, user_speed
 
 XRAY_TAG = "VMess TCP"
@@ -112,5 +116,70 @@ def test_each_node_names_the_cores_that_carry_a_capped_user_without_a_cap(access
         for node_id in (mixed_node, singbox_node):
             delete_db_node(node_id)
         for core in (singbox, xray):
+            delete_core_if_present(access_token, core["id"])
+        delete_level(access_token, level["id"])
+
+
+@pytest.mark.parametrize(
+    ("core_type", "name"),
+    [
+        (CoreType.wg, "wireguard"),
+        (CoreType.openvpn, "openvpn"),
+        (CoreType.l2tp, "l2tp"),
+        (CoreType.mtproto, "mtproto"),
+        (CoreType.singbox, "sing-box"),
+    ],
+)
+def test_a_core_of_another_kind_is_named_only_when_it_carries_the_user(core_type, name):
+    reach = speed_crud.CoreReach(core_type, frozenset({"theirs", "mine"}))
+
+    assert speed_crud._uncapped([reach], {"mine"}) == [name]
+    assert speed_crud._uncapped([reach], {"elsewhere"}) == []
+
+
+def test_only_the_wireguard_inbounds_of_an_xray_core_are_named():
+    reach = speed_crud.CoreReach(CoreType.xray, frozenset({"vmess", "wg"}), frozenset({"wg"}))
+
+    assert speed_crud._uncapped([reach], {"wg"}) == ["wireguard (xray)"]
+    assert speed_crud._uncapped([reach], {"vmess"}) == []
+    assert speed_crud._uncapped([reach], {"vmess", "wg"}) == ["wireguard (xray)"]
+
+
+def test_xray_wireguard_kernel_wireguard_and_l2tp_are_named_from_the_real_cores(access_token):
+    secret, _ = generate_wireguard_keypair()
+    xray_wg_tag, kernel_tag, l2tp_tag = unique_name("spd_xwg"), unique_name("spd_kwg"), unique_name("spd_l2tp")
+    xray_wg = create_core(access_token, config=wireguard_config("xray", xray_wg_tag, secret, ["10.183.0.1/24"]))
+    kernel = create_core(access_token, type="wg", config=wireguard_config("wg", kernel_tag, secret, ["10.184.0.1/24"]))
+    l2tp = _l2tp_core(access_token, l2tp_tag)
+    xray = create_core(access_token)
+    wireguard_node = _node(xray_wg["id"], [])
+    kernel_node = _node(xray["id"], [kernel["id"], l2tp["id"]])
+    everything = create_group(access_token, inbound_tags=[XRAY_TAG, xray_wg_tag, kernel_tag, l2tp_tag])
+    vmess_only = create_group(access_token, inbound_tags=[XRAY_TAG])
+    reaches_all = create_user(access_token, group_ids=[everything["id"]])
+    reaches_vmess = create_user(access_token, group_ids=[vmess_only["id"]])
+    level = create_level(access_token)
+    try:
+        for user in (reaches_all, reaches_vmess):
+            assert assign(access_token, user["username"], level["id"]).status_code == status.HTTP_200_OK
+
+        assert _on_node(access_token, reaches_all["username"], wireguard_node)["uncapped_backends"] == [
+            "wireguard (xray)"
+        ]
+        assert _on_node(access_token, reaches_all["username"], kernel_node)["uncapped_backends"] == [
+            "l2tp",
+            "wireguard",
+        ]
+        assert _on_node(access_token, reaches_vmess["username"], wireguard_node)["uncapped_backends"] == []
+        assert _on_node(access_token, reaches_vmess["username"], kernel_node)["uncapped_backends"] == []
+    finally:
+        for user in (reaches_all, reaches_vmess):
+            assign(access_token, user["username"], None)
+            delete_user(access_token, user["username"])
+        for group in (everything, vmess_only):
+            delete_group_if_present(access_token, group["id"])
+        for node_id in (wireguard_node, kernel_node):
+            delete_db_node(node_id)
+        for core in (xray_wg, kernel, l2tp, xray):
             delete_core_if_present(access_token, core["id"])
         delete_level(access_token, level["id"])

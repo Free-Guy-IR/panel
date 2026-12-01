@@ -45,6 +45,7 @@ CORE_NAMES = {
     CoreType.l2tp: "l2tp",
     CoreType.mtproto: "mtproto",
 }
+XRAY_WIREGUARD = "wireguard (xray)"
 
 
 class DeliveryResult(StrEnum):
@@ -77,6 +78,7 @@ class NodeCapView:
 class CoreReach:
     type: str
     inbounds: frozenset[str]
+    wireguard_inbounds: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -610,7 +612,13 @@ async def _node_cores(db: AsyncSession) -> dict[int, list[int]]:
 
 
 def _uncapped(cores: Sequence[CoreReach], user_tags: set[str]) -> list[str]:
-    return sorted({_core_name(core.type) for core in cores if core.type != CoreType.xray and core.inbounds & user_tags})
+    names = set()
+    for core in cores:
+        if core.type != CoreType.xray and core.inbounds & user_tags:
+            names.add(_core_name(core.type))
+        if core.type == CoreType.xray and core.wireguard_inbounds & user_tags:
+            names.add(XRAY_WIREGUARD)
+    return sorted(names)
 
 
 async def user_cap_view(db: AsyncSession, user_id: int, cores: Mapping[int, CoreReach]) -> UserCapView:
