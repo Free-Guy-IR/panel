@@ -45,15 +45,13 @@ def _entries_for(node: SpeedNode, email: str) -> list[tuple[str, int, int, int]]
 
 class Scheduled:
     def __init__(self, monkeypatch):
-        self.monkeypatch = monkeypatch
         self.batches: list[list] = []
         monkeypatch.setattr(speed_push, "schedule_push", self.batches.append)
+        monkeypatch.setattr(speed_push, "_state", speed_push.DeliveryState())
 
     def deliver(self) -> None:
         while self.batches:
-            entries = self.batches.pop(0)
-            self.monkeypatch.setattr(speed_push, "_state", speed_push.DeliveryState())
-            asyncio.run(speed_push.push_entries(entries))
+            asyncio.run(speed_push.push_entries(self.batches.pop(0)))
 
 
 @pytest.fixture

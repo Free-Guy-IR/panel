@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime as dt, timedelta as td
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from app.fork.operation.node_connect_generation import bump_connect_generation
 from app.node import node_manager
 from app.operation.node import NodeOperation
 from tests.a1_bridge_harness import concurrent_sessions, get_db_for, isolate_node_manager
-from tests.api import TestSession
+from tests.api import GetTestDB, TestSession
 from tests.api.helpers import unique_name
 from tests.fork.speed_helpers import (
     NodeModel,
@@ -659,3 +660,23 @@ async def test_a_node_that_answers_nothing_leaves_the_cap_not_applied_and_it_lan
     assert node.requests == [(sent, False, 0), (sent, False, 0)]
     landed = (await _states([node_id], [user_id]))[(node_id, user_id)]
     assert (landed.state, landed.confirmed_revision) == ("applied", entries[0].revision)
+
+
+async def _read_counter() -> int:
+    async with TestSession() as db:
+        return await speed_crud.read_commit_revision(db)
+
+
+async def test_a_push_run_on_another_loop_leaves_the_shared_test_connection_usable_here(fleet, monkeypatch):
+    monkeypatch.setattr(speed_push, "GetDB", GetTestDB)
+    (user_id,) = await _users(fleet, 1)
+    node_ids = await _nodes(fleet, 3)
+    monkeypatch.setattr(node_manager, "_nodes", {node_id: SpeedNode() for node_id in node_ids})
+    entries = await _assign(user_id, await _level(fleet, 10))
+
+    await asyncio.to_thread(asyncio.run, speed_push.push_entries(entries))
+
+    states = await _states(node_ids, [user_id])
+    assert [states[(node_id, user_id)].state for node_id in node_ids] == ["applied"] * 3
+    counters = await asyncio.gather(*(_read_counter() for _ in range(4)))
+    assert len(set(counters)) == 1

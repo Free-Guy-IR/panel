@@ -42,23 +42,60 @@ class SpeedCapNoAnswer(Exception):
     pass
 
 
+class LoopBound:
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        self.database = asyncio.Lock()
+        self.nodes: dict[int, asyncio.Lock] = {}
+        self.wake = asyncio.Event()
+        self.pushes: set[asyncio.Task] = set()
+
+
 class DeliveryState:
     def __init__(self) -> None:
         self.reconciled: dict[int, tuple[int, float]] = {}
         self.supported: dict[int, tuple[int, bool]] = {}
         self.requested: set[int] = set()
-        self.locks: dict[int, asyncio.Lock] = {}
-        self.wake: asyncio.Event | None = None
-        self.pushes: set[asyncio.Task] = set()
-        self.writes = asyncio.Lock()
         self.heal_due: dict[int, int] = {}
         self.healed_at: dict[int, float] = {}
+        self.bound: LoopBound | None = None
+
+    def here(self) -> LoopBound:
+        loop = asyncio.get_running_loop()
+        if self.bound is None or self.bound.loop is not loop:
+            self.bound = LoopBound(loop)
+        return self.bound
+
+    @property
+    def database(self) -> asyncio.Lock:
+        return self.here().database
+
+    @property
+    def pushes(self) -> set[asyncio.Task]:
+        return self.here().pushes
 
     def lock(self, node_id: int) -> asyncio.Lock:
-        held = self.locks.get(node_id)
+        nodes = self.here().nodes
+        held = nodes.get(node_id)
         if held is None:
-            held = self.locks[node_id] = asyncio.Lock()
+            held = nodes[node_id] = asyncio.Lock()
         return held
+
+    def wake_event(self) -> asyncio.Event:
+        return self.here().wake
+
+    def nudge(self) -> None:
+        bound = self.bound
+        if bound is None or bound.loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is bound.loop:
+            bound.wake.set()
+        else:
+            bound.loop.call_soon_threadsafe(bound.wake.set)
 
     def note_support(self, node_id: int, supported: bool) -> None:
         self.supported[node_id] = (connect_generation(node_id), supported)
@@ -95,14 +132,11 @@ _state = DeliveryState()
 
 def request_speed_reconcile(node_id: int) -> None:
     _state.requested.add(node_id)
-    if _state.wake is not None:
-        _state.wake.set()
+    _state.nudge()
 
 
 def wake_event() -> asyncio.Event:
-    if _state.wake is None:
-        _state.wake = asyncio.Event()
-    return _state.wake
+    return _state.wake_event()
 
 
 async def send_set_user_speeds(
@@ -138,7 +172,7 @@ async def _healthy(pg_node) -> bool:
 
 async def _record(node_id: int, outcomes: list[Outcome]) -> None:
     try:
-        async with _state.writes, GetDB() as db:
+        async with _state.database, GetDB() as db:
             await begin_immediate_if_sqlite(db)
             await speed_crud.record_outcomes(db, node_id, outcomes, utcnow())
             await db.commit()
@@ -151,7 +185,7 @@ def _outcomes(entries: Sequence[SpeedEntry], result: DeliveryResult, reason: str
 
 
 async def _counter() -> int:
-    async with GetDB() as db:
+    async with _state.database, GetDB() as db:
         return await speed_crud.read_commit_revision(db)
 
 
@@ -221,7 +255,7 @@ async def _deliver(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> Deli
 async def _heal(node_id: int, pg_node) -> DeliveryResult:
     high_water = _state.heal_due.pop(node_id, 0)
     _state.healed_at[node_id] = monotonic()
-    async with _state.writes, GetDB() as db:
+    async with _state.database, GetDB() as db:
         await begin_immediate_if_sqlite(db)
         snapshot_revision, entries = await speed_crud.healing_snapshot(db, high_water)
         await db.commit()
@@ -232,7 +266,7 @@ async def _heal(node_id: int, pg_node) -> DeliveryResult:
 
 
 async def _send_snapshot(node_id: int, pg_node) -> DeliveryResult:
-    async with GetDB() as db:
+    async with _state.database, GetDB() as db:
         snapshot_revision, entries = await speed_crud.speed_snapshot(db)
     return await _replace_all(node_id, pg_node, snapshot_revision, entries)
 
@@ -253,7 +287,7 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
     _state.mark_reconciled(node_id, True)
     await _record(node_id, _answered(entries, response, snapshot_revision=snapshot_revision))
     try:
-        async with _state.writes, GetDB() as db:
+        async with _state.database, GetDB() as db:
             await speed_crud.forget_covered_removals(db, node_id, snapshot_revision)
             await db.commit()
     except Exception as exc:
@@ -311,7 +345,7 @@ async def cancel_pushes() -> None:
 
 
 async def _pending(node_id: int) -> list[SpeedEntry]:
-    async with GetDB() as db:
+    async with _state.database, GetDB() as db:
         return await speed_crud.pending_for_node(db, node_id, utcnow(), SCOPED_CHUNK)
 
 

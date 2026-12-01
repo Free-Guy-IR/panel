@@ -16,6 +16,7 @@ from app.db.crud.node import get_inbounds_usage as fetch_inbounds_usage, get_nod
 from app.db.models import CoreConfig, Node, NodeStatus, User
 from app.fork.cores.singbox_guard import singbox_index_keyed_inbounds, unsafe_singbox_node_message
 from app.fork.crud.group_scope import user_in_allowed_groups
+from app.fork.operation.node_messages import describe_error
 from app.fork.operation.node_snapshots import check_fence, full_sync_fence, node_users_loader, resolve_users
 from app.fork.operation.usage_guard import usage_aggregation_guard
 from app.models.admin import AdminDetails
@@ -36,6 +37,15 @@ def _connect_lock(node_id: int) -> asyncio.Lock:
     if lock is None:
         lock = _CONNECT_LOCKS[node_id] = asyncio.Lock()
     return lock
+
+
+def _request_speed_reconcile(node_id: int) -> None:
+    try:
+        from app.fork.operation.speed_push import request_speed_reconcile
+
+        request_speed_reconcile(node_id)
+    except Exception as exc:
+        logger.error(f"Speed caps of node {node_id} wait for the next reconcile round: {describe_error(exc)}")
 
 
 _connect_snapshots = itertools.count(1)
@@ -363,9 +373,7 @@ class NodeExtraCoresMixin:
         held=None,
         running: set | None = None,
     ) -> str:
-        from app.fork.operation.speed_push import request_speed_reconcile
-
-        request_speed_reconcile(db_node.id)
+        _request_speed_reconcile(db_node.id)
         if not extra_cores:
             return ""
 
