@@ -13,7 +13,6 @@ export type {
   ForkPersistedFields,
   L2tpCoreSection,
   OvCoreSection,
-  SbCoreSection,
 } from './core-editor'
 export { forkBaselineConfigString, forkCurrentConfigString } from './change-state'
 export { forkDraftSig } from './draft-sig'

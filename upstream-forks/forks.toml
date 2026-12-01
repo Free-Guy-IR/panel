@@ -107,7 +107,7 @@ reason = "the fork is a patch branch (v1.13.14-hotreload) on a sing-box release,
 name = "singbox-config-kit"
 mode = "original"
 fork = "Free-Guy-IR/singbox-config-kit"
-reason = "written for the fork; it has no upstream"
+reason = "written for the fork; it has no upstream. The dashboard stopped importing it on 2026-12-01 with the sing-box core editor; it stays a dependency because @pasarguard/core-kit still requires it"
 
 [[repo]]
 name = "l2tp-config-kit"

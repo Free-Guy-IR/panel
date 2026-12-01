@@ -1,11 +1,9 @@
 import type { StateCreator } from 'zustand'
 import type { CoreKind } from '@pasarguard/core-kit'
-import type { SingBoxCoreDraft } from '@pasarguard/singbox-config-kit'
 import type { OpenVPNCoreDraft } from '@pasarguard/openvpn-config-kit'
 import type { L2TPCoreDraft } from '@pasarguard/l2tp-config-kit'
 import type { CoreResponse } from '@/service/api'
 import { apiCoreTypeToKind } from '@/features/core-editor/kit/core-kind'
-import { createNewSingBoxDraft, draftToPersistedConfig as sbDraftToPersistedConfig, singBoxConfigToDraft } from '@/features/core-editor/kit/singbox-adapter'
 import { createNewOpenVPNDraft, draftToPersistedConfig as ovDraftToPersistedConfig, openVPNConfigToDraft } from '@/features/core-editor/kit/openvpn-adapter'
 import { createNewL2TPDraft, draftToPersistedConfig as l2tpDraftToPersistedConfig, l2tpConfigToDraft } from '@/features/core-editor/kit/l2tp-adapter'
 import {
@@ -16,7 +14,7 @@ import {
   type ForkPersistedFields,
 } from './core-editor-types'
 
-export type { ForkCoreEditorSlice, ForkCoreKind, ForkCoreSection, ForkPersistedFields, L2tpCoreSection, OvCoreSection, SbCoreSection } from './core-editor-types'
+export type { ForkCoreEditorSlice, ForkCoreKind, ForkCoreSection, ForkPersistedFields, L2tpCoreSection, OvCoreSection } from './core-editor-types'
 export { isForkCoreKind } from './core-editor-types'
 
 type SetFn = (partial: Record<string, unknown>) => void
@@ -54,10 +52,6 @@ type UpstreamSlice = {
   applyMonacoJson: () => { ok: true } | { ok: false; error: string }
 }
 
-function cloneSb(d: SingBoxCoreDraft): SingBoxCoreDraft {
-  return JSON.parse(JSON.stringify(d)) as SingBoxCoreDraft
-}
-
 function cloneOv(d: OpenVPNCoreDraft): OpenVPNCoreDraft {
   return JSON.parse(JSON.stringify(d)) as OpenVPNCoreDraft
 }
@@ -67,13 +61,10 @@ function cloneL2tp(d: L2TPCoreDraft): L2TPCoreDraft {
 }
 
 function emptyForkDraftFields(): ForkPersistedFields & {
-  sbBaseline: null
   ovBaseline: null
   l2tpBaseline: null
 } {
   return {
-    sbDraft: null,
-    sbBaseline: null,
     ovDraft: null,
     ovBaseline: null,
     l2tpDraft: null,
@@ -109,16 +100,6 @@ type ForkKindHandler = {
 }
 
 const handlers: Record<ForkCoreKind, ForkKindHandler> = {
-  singbox: {
-    defaultSection: 'inbounds',
-    overviewSection: 'inbounds',
-    create: createNewSingBoxDraft,
-    parse: singBoxConfigToDraft,
-    persist: d => sbDraftToPersistedConfig(d as SingBoxCoreDraft),
-    clone: d => cloneSb(d as SingBoxCoreDraft),
-    assign: (draft, baseline) => ({ sbDraft: draft, sbBaseline: baseline }),
-    read: s => s.sbDraft,
-  },
   openvpn: {
     defaultSection: 'instances',
     overviewSection: 'instances',
@@ -161,7 +142,6 @@ function monacoForDraft(kind: ForkCoreKind, draft: unknown, fallback?: unknown):
 
 function captureForkFields(s: ForkStoreView): ForkPersistedFields {
   return {
-    sbDraft: s.sbDraft ? cloneSb(s.sbDraft) : null,
     ovDraft: s.ovDraft ? cloneOv(s.ovDraft) : null,
     l2tpDraft: s.l2tpDraft ? cloneL2tp(s.l2tpDraft) : null,
   }
@@ -184,7 +164,6 @@ export function composeForkPersistedSnapshot(s: ForkStoreView): ForkStoreView['p
 }
 
 function snapshotDraft(snapshot: NonNullable<ForkStoreView['persistedSnapshot']>, kind: ForkCoreKind): unknown {
-  if (kind === 'singbox') return snapshot.sbDraft
   if (kind === 'openvpn') return snapshot.ovDraft
   return snapshot.l2tpDraft
 }
@@ -302,23 +281,10 @@ function hydrateForkKind(args: {
 
 export function createForkCoreEditorSlice(set: SetFn, get: GetFn): ForkCoreEditorSlice {
   return {
-    sbDraft: null,
-    sbBaseline: null,
     ovDraft: null,
     ovBaseline: null,
     l2tpDraft: null,
     l2tpBaseline: null,
-    setSbDraft: sbDraft => {
-      set({ sbDraft, dirty: true })
-      get().syncMonacoFromDraft()
-    },
-    updateSbDraft: updater => {
-      const cur = get().sbDraft
-      if (!cur) return
-      const next = updater(cloneSb(cur))
-      set({ sbDraft: next, dirty: true })
-      get().syncMonacoFromDraft()
-    },
     setOvDraft: ovDraft => {
       set({ ovDraft, dirty: true })
       get().syncMonacoFromDraft()
@@ -412,7 +378,7 @@ function tryForkMarkClean(set: SetFn, get: GetFn): boolean {
   const h = handlers[s.kind]
   const draft = h.read(s)
   if (!draft) return false
-  const baselineKey = s.kind === 'singbox' ? 'sbBaseline' : s.kind === 'openvpn' ? 'ovBaseline' : 'l2tpBaseline'
+  const baselineKey = s.kind === 'openvpn' ? 'ovBaseline' : 'l2tpBaseline'
   set({ [baselineKey]: h.clone(draft), dirty: false, monacoDirty: false })
   return true
 }
@@ -442,7 +408,7 @@ function tryForkApplyMonaco(set: SetFn, get: GetFn): { ok: true } | { ok: false;
   }
   const r = handlers[s.kind].parse(parsed)
   if (!r.ok) return { ok: false, error: r.message }
-  const draftKey = s.kind === 'singbox' ? 'sbDraft' : s.kind === 'openvpn' ? 'ovDraft' : 'l2tpDraft'
+  const draftKey = s.kind === 'openvpn' ? 'ovDraft' : 'l2tpDraft'
   set({ [draftKey]: r.draft, dirty: true, monacoDirty: false })
   return { ok: true }
 }

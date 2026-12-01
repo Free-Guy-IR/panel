@@ -1,4 +1,4 @@
-"""Backfill a persisted Hysteria2 password for users created before sing-box support.
+"""Backfill a persisted Hysteria2 password for users created before Hysteria2 support.
 
 ``ProxyTable.hysteria2`` (app/models/proxy.py) fills a missing key with
 ``Hysteria2Settings(password=random_password())`` via Pydantic's
@@ -13,7 +13,7 @@ This script is idempotent: it only touches users where the "hysteria2" key
 is genuinely absent, and only adds that key - no other field is read or
 modified. Safe to re-run; a second run is a no-op once every user has the
 key. Run once after upgrading a pre-existing install to a panel build that
-supports the sing-box/Hysteria2 core, from inside the panel container:
+supports Hysteria2, from inside the panel container:
 
     docker exec <panel-container> python3 scripts/backfill_hysteria2_passwords.py
 

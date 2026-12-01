@@ -4,7 +4,6 @@ import { useCoreEditorStore } from '@/features/core-editor/state/core-editor-sto
 import {
   L2TP_CORE_SECTION_NAV,
   OPENVPN_CORE_SECTION_NAV,
-  SING_BOX_CORE_SECTION_NAV,
   WG_CORE_SECTION_NAV,
   XRAY_CORE_SECTION_NAV,
 } from '@/features/core-editor/kit/core-section-nav'
@@ -12,7 +11,6 @@ import { useTranslation } from 'react-i18next'
 
 function sectionNavForKind(kind: CoreKind) {
   if (kind === 'wg') return WG_CORE_SECTION_NAV
-  if (kind === 'singbox') return SING_BOX_CORE_SECTION_NAV
   if (kind === 'openvpn') return OPENVPN_CORE_SECTION_NAV
   if (kind === 'l2tp') return L2TP_CORE_SECTION_NAV
   return XRAY_CORE_SECTION_NAV
@@ -63,7 +61,7 @@ export function CoreSectionTabsPlaceholder({
   className,
 }: {
   kind: CoreKind
-  /** Defaults: inbounds (xray/singbox) / interface (wg) / instances (openvpn) / settings (l2tp). */
+  /** Defaults: inbounds (xray) / interface (wg) / instances (openvpn) / settings (l2tp). */
   activeSectionId?: string
   className?: string
 }) {
