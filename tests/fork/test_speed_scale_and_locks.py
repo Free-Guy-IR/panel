@@ -153,6 +153,34 @@ async def test_assign_reads_the_level_after_the_counter_lock_not_from_an_older_r
     assert entry.down_bps == 20_000_000
 
 
+async def test_a_level_edit_reads_assignments_and_scopes_after_the_counter_lock_not_from_an_older_read_view(fleet):
+    moved, rescoped, joined = await _users(fleet, 3)
+    (node_id,) = await _nodes(fleet, 1)
+    level = await _level(fleet, 10)
+    other = await _level(fleet, 30)
+    await _assign(moved, level)
+    await _assign(rescoped, level)
+    async with TestSession() as viewer, TestSession() as editor:
+        assert (await viewer.execute(select(SpeedLevel.down_mbps).where(SpeedLevel.id == level.id))).scalar() == 10
+        await speed_crud.assign_level(editor, moved, other)
+        await speed_crud.assign_level(editor, rescoped, level, speed_crud.Scope(frozenset({node_id}), ("spd-edge",)))
+        await speed_crud.assign_level(editor, joined, level)
+        await editor.commit()
+
+        await speed_crud.lock_commit_counter(viewer)
+        edited = await speed_crud.get_level(viewer, level.id, for_update=True)
+        edited.down_mbps = 20
+        await viewer.flush()
+        entries = await speed_crud.restamp_level(viewer, edited)
+        await viewer.commit()
+
+    sent = {int(entry.email): (entry.down_bps, entry.nodes, entry.inbound_tags) for entry in entries}
+    assert sent == {
+        rescoped: (20_000_000, frozenset({node_id}), ("spd-edge",)),
+        joined: (20_000_000, None, ()),
+    }
+
+
 async def test_a_harmless_reorder_of_one_users_diffs_heals_nothing(fleet):
     (user_id,) = await _users(fleet, 1)
     (node_id,) = await _nodes(fleet, 1)
