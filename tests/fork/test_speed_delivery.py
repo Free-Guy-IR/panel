@@ -16,7 +16,7 @@ from app.fork.operation.node_connect_generation import bump_connect_generation
 from app.node import node_manager
 from app.operation.node import NodeOperation
 from tests.a1_bridge_harness import concurrent_sessions, get_db_for, isolate_node_manager
-from tests.api import GetTestDB, TestSession
+from tests.api import GetTestDB, TestSession, engine as test_engine
 from tests.api.helpers import unique_name
 from tests.fork.speed_helpers import (
     NodeModel,
@@ -26,6 +26,7 @@ from tests.fork.speed_helpers import (
     seed_nodes,
     seed_users,
     use_contract_messages,
+    use_speed_db,
 )
 
 TRANSIENT_ERRORS = [
@@ -65,7 +66,7 @@ async def fleet(monkeypatch):
     monkeypatch.setattr(speed_push, "utcnow", lambda: holder.clock)
     monkeypatch.setattr(speed_push, "monotonic", lambda: 1_000_000.0 + holder.ticks)
     async with concurrent_sessions() as sessions:
-        monkeypatch.setattr(speed_push, "GetDB", get_db_for(sessions))
+        use_speed_db(monkeypatch, get_db_for(sessions), sessions.kw["bind"])
         yield holder
     async with TestSession() as db:
         await db.execute(delete(PerNodeCapStatus).where(PerNodeCapStatus.node_id.in_(holder.node_ids)))
@@ -669,7 +670,7 @@ async def _read_counter() -> int:
 
 
 async def test_a_push_run_on_another_loop_leaves_the_shared_test_connection_usable_here(fleet, monkeypatch):
-    monkeypatch.setattr(speed_push, "GetDB", GetTestDB)
+    use_speed_db(monkeypatch, GetTestDB, test_engine)
     (user_id,) = await _users(fleet, 1)
     node_ids = await _nodes(fleet, 3)
     monkeypatch.setattr(node_manager, "_nodes", {node_id: SpeedNode() for node_id in node_ids})

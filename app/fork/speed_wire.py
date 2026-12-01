@@ -3,8 +3,6 @@ from dataclasses import dataclass
 
 from PasarGuardNodeBridge.common import service_pb2
 
-from app.node.user import _serialize_user_for_node
-
 BITS_PER_MEGABIT = 1_000_000
 BRIDGE_SPEED_MESSAGES = ("SetUserSpeedsRequest", "SpeedEntry")
 
@@ -33,7 +31,7 @@ def mbps_to_bps(mbps: int | None) -> int:
 
 
 def speed_email(user_id: int) -> str:
-    return _serialize_user_for_node(user_id, {}).email
+    return str(user_id)
 
 
 def bridge_speaks_speed_caps() -> bool:

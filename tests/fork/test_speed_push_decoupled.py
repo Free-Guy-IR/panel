@@ -8,7 +8,7 @@ from app.db.models import Node
 from app.fork.operation import speed_push
 from app.node import node_manager, sync as node_sync
 from app.node.user import node_payload_signature
-from tests.api import GetTestDB, TestSession, client
+from tests.api import GetTestDB, TestSession, client, engine as test_engine
 from tests.api.helpers import (
     auth_headers,
     create_core,
@@ -26,6 +26,7 @@ from tests.fork.speed_helpers import (
     drop_rows,
     seed_nodes,
     use_contract_messages,
+    use_speed_db,
     user_speed,
     wait_for,
 )
@@ -57,7 +58,7 @@ class Scheduled:
 @pytest.fixture
 def fleet(monkeypatch):
     use_contract_messages(monkeypatch)
-    monkeypatch.setattr(speed_push, "GetDB", GetTestDB)
+    use_speed_db(monkeypatch, GetTestDB, test_engine)
     node_ids = asyncio.run(seed_nodes(3))
     nodes = {node_ids[0]: SpeedNode(), node_ids[1]: SpeedNode(), node_ids[2]: SpeedNode(supported=False)}
     monkeypatch.setattr(node_manager, "_nodes", nodes)

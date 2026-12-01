@@ -9,10 +9,18 @@ from app.fork.crud import speed as speed_crud
 from app.fork.operation import speed_push
 from app.node import node_manager
 from tests.a1_bridge_harness import isolate_node_manager
-from tests.api import GetTestDB, client
+from tests.api import GetTestDB, client, engine as test_engine
 from tests.api.helpers import auth_headers, create_user, delete_user
 from tests.api.scoped_admin import ScopedAdmin
-from tests.fork.speed_helpers import assign, create_level, delete_level, drop_rows, seed_nodes, use_contract_messages
+from tests.fork.speed_helpers import (
+    assign,
+    create_level,
+    delete_level,
+    drop_rows,
+    seed_nodes,
+    use_contract_messages,
+    use_speed_db,
+)
 from tests.fork.test_speed_reconcile_rounds import _bridge_node, _closed_port
 
 OWN_USERS_ONLY = {"users": {"create": True, "read": {"scope": 1}, "update": {"scope": 1}}}
@@ -25,7 +33,7 @@ STATE_FIELDS = ("state", "reason", "confirmed_at", "uncapped_backends")
 def unreachable_node(monkeypatch):
     use_contract_messages(monkeypatch)
     monkeypatch.setattr(speed_push, "schedule_push", lambda entries: None)
-    monkeypatch.setattr(speed_push, "GetDB", GetTestDB)
+    use_speed_db(monkeypatch, GetTestDB, test_engine)
     monkeypatch.setattr(speed_push, "_state", speed_push.DeliveryState())
     node_ids = asyncio.run(seed_nodes(2))
     port = _closed_port()

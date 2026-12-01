@@ -57,6 +57,14 @@ def wait_for(predicate, timeout: float = 5.0) -> bool:
     return predicate()
 
 
+def use_speed_db(monkeypatch, get_db, engine) -> None:
+    from app.fork.operation import speed_push
+    from app.jobs import record_usages
+
+    monkeypatch.setattr(speed_push, "GetDB", get_db)
+    monkeypatch.setattr(record_usages, "engine", engine)
+
+
 async def seed_users(count: int) -> list[int]:
     async with TestSession() as db:
         users = [User(username=unique_name("spd"), proxy_settings=ProxyTable().dict(no_obj=True)) for _ in range(count)]

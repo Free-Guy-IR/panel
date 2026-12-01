@@ -2,8 +2,11 @@ import asyncio
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from functools import partial
 
 from PasarGuardNodeBridge import Health, NodeAPIError
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import GetDB
 from app.db.base import begin_immediate_if_sqlite
@@ -30,6 +33,8 @@ HEAL_SPACING_SECONDS = 10.0
 SET_USER_SPEEDS_TIMEOUT_SECONDS = 30
 RECONCILE_CONCURRENCY = 5
 NODE_RECONCILE_TIMEOUT_SECONDS = 45.0
+RECORD_CHUNK = 500
+BUILD_OFF_LOOP_ENTRIES = 2000
 NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
 NO_ENTRY_POINT_SUPPORT = "this panel's node bridge cannot limit a cap to entry points yet"
 NODE_UNSUPPORTED = "the node does not support speed caps"
@@ -181,7 +186,8 @@ async def send_set_user_speeds(
     method = getattr(pg_node, "set_user_speeds", None)
     if method is None or not bridge_speaks_speed_caps():
         raise SpeedCapUnsupported(NO_BRIDGE_SUPPORT)
-    request = set_user_speeds_request(entries, replace_all=replace_all, snapshot_revision=snapshot_revision)
+    build = partial(set_user_speeds_request, entries, replace_all=replace_all, snapshot_revision=snapshot_revision)
+    request = await asyncio.to_thread(build) if len(entries) > BUILD_OFF_LOOP_ENTRIES else build()
     try:
         response = await method(request, timeout=SET_USER_SPEEDS_TIMEOUT_SECONDS)
     except NodeAPIError as exc:
@@ -213,14 +219,43 @@ async def _healthy(pg_node) -> bool:
         return False
 
 
-async def _record(node_id: int, outcomes: list[Outcome]) -> None:
+def _user_chunks(outcomes: Sequence[Outcome], size: int = RECORD_CHUNK) -> list[list[Outcome]]:
+    chunks: list[list[Outcome]] = []
+    users = 0
+    last = None
+    for outcome in sorted(outcomes, key=lambda item: (item.user_id, item.entry.revision)):
+        if outcome.user_id != last:
+            if not chunks or users == size:
+                chunks.append([])
+                users = 0
+            users += 1
+            last = outcome.user_id
+        chunks[-1].append(outcome)
+    return chunks
+
+
+async def _record_chunk(node_id: int, chunk: list[Outcome], conn) -> None:
+    if conn.dialect.name == "sqlite":
+        await conn.execute(text("BEGIN IMMEDIATE"))
+    db = AsyncSession(bind=conn, expire_on_commit=False)
     try:
-        async with _state.database, GetDB() as db:
-            await begin_immediate_if_sqlite(db)
-            await speed_crud.record_outcomes(db, node_id, outcomes, utcnow())
-            await db.commit()
-    except Exception as exc:
-        logger.warning(f"speed caps for node {node_id} were sent but their state was not recorded: {exc}")
+        await speed_crud.record_outcomes(db, node_id, chunk, utcnow())
+        await db.flush()
+    finally:
+        await db.close()
+
+
+async def _record(node_id: int, outcomes: list[Outcome]) -> None:
+    from app.jobs.record_usages import run_in_retried_transaction
+
+    for chunk in _user_chunks(outcomes):
+        try:
+            async with _state.database:
+                await run_in_retried_transaction(partial(_record_chunk, node_id, chunk))
+        except Exception as exc:
+            logger.warning(f"speed caps for node {node_id} were sent but their state was not recorded: {exc}")
+            return
+        await asyncio.sleep(0)
 
 
 def _outcomes(entries: Sequence[SpeedEntry], result: DeliveryResult, reason: str | None = None) -> list[Outcome]:
@@ -280,6 +315,21 @@ async def _sendable(node_id: int, entries: Sequence[SpeedEntry]) -> list[SpeedEn
     return [entry for entry in entries if not entry.inbound_tags]
 
 
+async def _colliding(entries: Sequence[SpeedEntry], response) -> list[SpeedEntry]:
+    stale = set(response.stale)
+    listed = [entry for entry in entries if entry.email in stale]
+    if not listed:
+        return []
+    async with _state.database, GetDB() as db:
+        current = await speed_crud.cap_revisions(db, [speed_crud.user_id_of(entry) for entry in listed])
+    return [
+        entry
+        for entry in listed
+        if current.get(speed_crud.user_id_of(entry)) == entry.revision
+        or (entry.clears and speed_crud.user_id_of(entry) not in current)
+    ]
+
+
 async def _deliver(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> DeliveryResult:
     entries = await _sendable(node_id, entries)
     if not entries:
@@ -296,13 +346,14 @@ async def _deliver(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> Deli
     _state.note_support(node_id, True)
     ahead = await _ahead(node_id, response)
     await _record(node_id, _answered(node_id, entries, response, acknowledged=not ahead))
-    if response.stale and not ahead:
+    colliding = [] if ahead else await _colliding(entries, response)
+    if colliding:
         logger.info(
-            f"node {node_id} already held {len(response.stale)} of these speed-cap revisions; "
+            f"node {node_id} holds {len(colliding)} of these current speed-cap revisions with other caps; "
             "sending the node a healing snapshot"
         )
         _state.owe_heal(node_id, response.high_water)
-    if ahead or response.stale:
+    if ahead or colliding:
         if _state.heal_ready(node_id):
             await _heal(node_id, pg_node)
         return DeliveryResult.transient

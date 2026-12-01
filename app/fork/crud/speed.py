@@ -101,6 +101,14 @@ class UserCapView:
     scope: Scope | None = None
 
 
+IN_CHUNK = 500
+
+
+def chunked(items: Sequence, size: int = IN_CHUNK):
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 def epoch_microseconds() -> int:
     return time.time_ns() // 1_000
 
@@ -234,17 +242,16 @@ async def _owe_removal(db: AsyncSession, user_id: int, revision: int) -> None:
         )
 
 
-async def _scope_nodes(db: AsyncSession, user_ids: Sequence[int]) -> dict[int, set[int]]:
+async def _scope_nodes(db: AsyncSession, user_ids: Sequence[int], *, for_update: bool = False) -> dict[int, set[int]]:
     found: dict[int, set[int]] = defaultdict(set)
-    if not user_ids:
-        return found
-    rows = await db.execute(
-        select(user_speed_nodes.c.user_id, user_speed_nodes.c.node_id).where(
-            user_speed_nodes.c.user_id.in_(list(user_ids))
+    for chunk in chunked(list(user_ids)):
+        statement = select(user_speed_nodes.c.user_id, user_speed_nodes.c.node_id).where(
+            user_speed_nodes.c.user_id.in_(chunk)
         )
-    )
-    for user_id, node_id in rows.all():
-        found[user_id].add(node_id)
+        if for_update:
+            statement = statement.with_for_update()
+        for user_id, node_id in (await db.execute(statement)).all():
+            found[user_id].add(node_id)
     return found
 
 
@@ -252,8 +259,8 @@ def _scope_of(nodes_limited: bool, inbound_tags, nodes: set[int]) -> Scope:
     return Scope(frozenset(nodes) if nodes_limited else None, entry_points(inbound_tags))
 
 
-async def read_scope(db: AsyncSession, row: UserSpeedAssignment) -> Scope:
-    nodes = (await _scope_nodes(db, [row.user_id])).get(row.user_id, set())
+async def read_scope(db: AsyncSession, row: UserSpeedAssignment, *, for_update: bool = False) -> Scope:
+    nodes = (await _scope_nodes(db, [row.user_id], for_update=for_update)).get(row.user_id, set())
     return _scope_of(row.nodes_limited, row.inbound_tags, nodes)
 
 
@@ -272,17 +279,18 @@ async def assign_level(
     await lock_commit_counter(db)
     wanted = None
     if level is not None:
-        wanted = await get_level(db, level.id)
+        wanted = await get_level(db, level.id, for_update=True)
         if wanted is None:
             raise LookupError(f"speed level {level.id} does not exist")
     row = (
         await db.execute(
             select(UserSpeedAssignment)
             .where(UserSpeedAssignment.user_id == user_id)
+            .with_for_update()
             .execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
-    current = (row.level_id, await read_scope(db, row)) if row is not None else None
+    current = (row.level_id, await read_scope(db, row, for_update=True)) if row is not None else None
     desired = (wanted.id, scope) if wanted is not None else None
     if current == desired:
         return []
@@ -485,10 +493,39 @@ def _unsupported(row: PerNodeCapStatus, outcome: Outcome) -> None:
     row.next_attempt_at = None
 
 
+async def cap_revisions(db: AsyncSession, user_ids: Sequence[int]) -> dict[int, int]:
+    found: dict[int, int] = {}
+    for chunk in chunked(list(user_ids)):
+        rows = await db.execute(
+            select(UserSpeedAssignment.user_id, UserSpeedAssignment.cap_revision).where(
+                UserSpeedAssignment.user_id.in_(chunk)
+            )
+        )
+        found.update(rows.all())
+    return found
+
+
 async def _alive(db: AsyncSession, node_id: int, user_ids: Sequence[int]) -> set[int]:
     if (await db.execute(select(Node.id).where(Node.id == node_id))).scalar() is None:
         return set()
-    return set((await db.execute(select(User.id).where(User.id.in_(user_ids)))).scalars().all())
+    alive: set[int] = set()
+    for chunk in chunked(list(user_ids)):
+        alive.update((await db.execute(select(User.id).where(User.id.in_(chunk)))).scalars().all())
+    return alive
+
+
+async def _status_rows(db: AsyncSession, node_id: int, user_ids: Sequence[int]) -> dict[int, PerNodeCapStatus]:
+    rows: dict[int, PerNodeCapStatus] = {}
+    for chunk in chunked(list(user_ids)):
+        found = await db.execute(
+            select(PerNodeCapStatus)
+            .where(PerNodeCapStatus.node_id == node_id, PerNodeCapStatus.user_id.in_(chunk))
+            .order_by(PerNodeCapStatus.user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        rows.update((row.user_id, row) for row in found.scalars())
+    return rows
 
 
 async def record_outcomes(db: AsyncSession, node_id: int, outcomes: Iterable[Outcome], now: dt) -> None:
@@ -497,27 +534,8 @@ async def record_outcomes(db: AsyncSession, node_id: int, outcomes: Iterable[Out
     if not user_ids:
         return
     alive = await _alive(db, node_id, user_ids)
-    wanted = dict(
-        (
-            await db.execute(
-                select(UserSpeedAssignment.user_id, UserSpeedAssignment.cap_revision).where(
-                    UserSpeedAssignment.user_id.in_(user_ids)
-                )
-            )
-        ).all()
-    )
-    rows = {
-        row.user_id: row
-        for row in (
-            await db.execute(
-                select(PerNodeCapStatus)
-                .where(PerNodeCapStatus.node_id == node_id, PerNodeCapStatus.user_id.in_(user_ids))
-                .order_by(PerNodeCapStatus.user_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-        ).scalars()
-    }
+    wanted = await cap_revisions(db, user_ids)
+    rows = await _status_rows(db, node_id, user_ids)
     for outcome in ordered:
         if outcome.user_id not in alive:
             continue
