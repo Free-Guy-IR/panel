@@ -330,13 +330,14 @@ async def restamp_level(db: AsyncSession, level: SpeedLevel) -> list[SpeedEntry]
             select(table.c.user_id, table.c.nodes_limited, table.c.inbound_tags)
             .where(table.c.level_id == level.id)
             .order_by(table.c.user_id)
+            .with_for_update()
         )
     ).all()
     if not rows:
         return []
     revision = await next_commit_revision(db)
     await db.execute(update(table).where(table.c.level_id == level.id).values(cap_revision=revision))
-    nodes = await _scope_nodes(db, [user_id for user_id, _, _ in rows])
+    nodes = await _scope_nodes(db, [user_id for user_id, _, _ in rows], for_update=True)
     return [
         cap_entry(
             user_id,
