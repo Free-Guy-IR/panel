@@ -243,8 +243,6 @@ export default function CoreEditorPage() {
 
   useEffect(() => {
     if (isNew || !validId || !coreData || serverConfigJson === null) return
-    // xray/wg/openvpn/l2tp cores are understood here. Loading anything else
-    // would silently misparse it and re-save it as an xray core on the next save.
     if (!isSupportedCoreEditorKind(coreData.type)) {
       toast.error(t('coreEditor.unsupportedType.title', { defaultValue: 'Unsupported core type' }), {
         description: t('coreEditor.unsupportedType.description', {

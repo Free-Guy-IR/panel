@@ -61,7 +61,6 @@ export function CoreSectionTabsPlaceholder({
   className,
 }: {
   kind: CoreKind
-  /** Defaults: inbounds (xray) / interface (wg) / instances (openvpn) / settings (l2tp). */
   activeSectionId?: string
   className?: string
 }) {
