@@ -28,6 +28,8 @@ PENDING_ROUNDS = 20
 RECONCILE_INTERVAL_SECONDS = 300.0
 HEAL_SPACING_SECONDS = 10.0
 SET_USER_SPEEDS_TIMEOUT_SECONDS = 30
+RECONCILE_CONCURRENCY = 5
+NODE_RECONCILE_TIMEOUT_SECONDS = 45.0
 NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
 NO_ENTRY_POINT_SUPPORT = "this panel's node bridge cannot limit a cap to entry points yet"
 
@@ -56,6 +58,12 @@ class LoopBound:
         self.nodes: dict[int, asyncio.Lock] = {}
         self.wake = asyncio.Event()
         self.pushes: set[asyncio.Task] = set()
+        self.reconciles: dict[int, asyncio.Task] = {}
+        self.slots = asyncio.Semaphore(RECONCILE_CONCURRENCY)
+
+    def forget_reconcile(self, node_id: int, done: asyncio.Task) -> None:
+        if self.reconciles.get(node_id) is done:
+            del self.reconciles[node_id]
 
 
 class DeliveryState:
@@ -65,6 +73,7 @@ class DeliveryState:
         self.requested: set[int] = set()
         self.heal_due: dict[int, int] = {}
         self.healed_at: dict[int, float] = {}
+        self.snapshot_backoff: dict[int, tuple[float, int]] = {}
         self.bound: LoopBound | None = None
 
     def here(self) -> LoopBound:
@@ -115,12 +124,23 @@ class DeliveryState:
         self.reconciled[node_id] = (connect_generation(node_id), monotonic())
         self.note_support(node_id, supported)
         self.requested.discard(node_id)
+        self.snapshot_backoff.pop(node_id, None)
+
+    def snapshot_failed(self, node_id: int) -> None:
+        failures = self.snapshot_backoff.get(node_id, (0.0, 0))[1] + 1
+        delay = min(speed_crud.BACKOFF_BASE_SECONDS * 2 ** (failures - 1), speed_crud.BACKOFF_MAX_SECONDS)
+        self.snapshot_backoff[node_id] = (monotonic() + delay, failures)
+        self.requested.discard(node_id)
+
+    def backing_off(self, node_id: int) -> bool:
+        held = self.snapshot_backoff.get(node_id)
+        return held is not None and monotonic() < held[0]
 
     def owe_heal(self, node_id: int, high_water: int) -> None:
         self.heal_due[node_id] = max(self.heal_due.get(node_id, 0), high_water)
 
     def heal_ready(self, node_id: int) -> bool:
-        if node_id not in self.heal_due:
+        if node_id not in self.heal_due or self.backing_off(node_id):
             return False
         last = self.healed_at.get(node_id)
         return last is None or monotonic() - last >= HEAL_SPACING_SECONDS
@@ -128,6 +148,8 @@ class DeliveryState:
     def needs_snapshot(self, node_id: int) -> bool:
         if node_id in self.requested:
             return True
+        if self.backing_off(node_id):
+            return False
         done = self.reconciled.get(node_id)
         if done is None or done[0] != connect_generation(node_id):
             return True
@@ -299,6 +321,7 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
         await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, str(exc)))
         return DeliveryResult.unsupported
     except Exception as exc:
+        _state.snapshot_failed(node_id)
         await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(exc)))
         return DeliveryResult.transient
     if await _ahead(node_id, response):
@@ -382,7 +405,7 @@ async def _reconcile_node(node_id: int, pg_node) -> None:
         if _state.needs_snapshot(node_id):
             await _send_snapshot(node_id, pg_node)
             return
-        if _state.known_unsupported(node_id):
+        if _state.known_unsupported(node_id) or _state.backing_off(node_id):
             return
         for _ in range(PENDING_ROUNDS):
             entries = await _pending(node_id)
@@ -392,10 +415,40 @@ async def _reconcile_node(node_id: int, pg_node) -> None:
                 return
 
 
-async def run_speed_reconcile() -> None:
-    nodes = list((await node_manager.get_nodes()).items())
-    for node_id, pg_node in nodes:
+async def _reconcile_within_deadline(node_id: int, pg_node, slots: asyncio.Semaphore) -> None:
+    async with slots:
         try:
-            await _reconcile_node(node_id, pg_node)
+            await asyncio.wait_for(_reconcile_node(node_id, pg_node), NODE_RECONCILE_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning(
+                f"speed caps for node {node_id} were not reconciled within {NODE_RECONCILE_TIMEOUT_SECONDS:g}s "
+                "and are retried next round"
+            )
         except Exception as exc:
             logger.warning(f"speed caps for node {node_id} were not reconciled this round: {exc}")
+
+
+def _start_reconcile(node_id: int, pg_node) -> asyncio.Task:
+    bound = _state.here()
+    task = bound.reconciles.get(node_id)
+    if task is None or task.done():
+        task = bound.reconciles[node_id] = asyncio.create_task(
+            _reconcile_within_deadline(node_id, pg_node, bound.slots), name=f"speed-reconcile-{node_id}"
+        )
+        task.add_done_callback(lambda done: bound.forget_reconcile(node_id, done))
+    return task
+
+
+async def run_speed_reconcile(wait: float | None = None) -> None:
+    nodes = list((await node_manager.get_nodes()).items())
+    tasks = [_start_reconcile(node_id, pg_node) for node_id, pg_node in nodes]
+    if tasks:
+        await asyncio.wait(tasks, timeout=wait)
+
+
+async def cancel_reconciles() -> None:
+    running = [task for task in _state.here().reconciles.values() if not task.done()]
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
