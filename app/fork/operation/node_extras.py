@@ -14,7 +14,6 @@ from app import notification
 from app.db import AsyncSession, GetDB
 from app.db.crud.node import get_inbounds_usage as fetch_inbounds_usage, get_node_by_id, get_nodes
 from app.db.models import CoreConfig, Node, NodeStatus, User
-from app.fork.cores.singbox_guard import singbox_index_keyed_inbounds, unsafe_singbox_node_message
 from app.fork.crud.group_scope import user_in_allowed_groups
 from app.fork.operation.node_snapshots import check_fence, full_sync_fence, node_users_loader, resolve_users
 from app.fork.operation.usage_guard import usage_aggregation_guard
@@ -135,7 +134,6 @@ def _l2tp_unsupported_message(node_version: str) -> str:
 
 _MULTI_INSTANCE_BACKENDS = {
     CoreType.wg: service.BackendType.WIREGUARD,
-    CoreType.singbox: service.BackendType.SING_BOX,
     CoreType.openvpn: service.BackendType.OPEN_VPN,
     CoreType.l2tp: service.BackendType.L2TP,
 }
@@ -398,15 +396,6 @@ class NodeExtraCoresMixin:
                 known_version = await _known_node_version(pg_node)
                 if _node_lacks_l2tp(known_version):
                     problems.append(f"core {core_id}: {_l2tp_unsupported_message(known_version)}")
-                    continue
-
-            singbox_offenders = singbox_index_keyed_inbounds(extra_core)
-            if singbox_offenders:
-                known_version = await _known_node_version(pg_node)
-                blocked = unsafe_singbox_node_message(f"Core {core_id}", singbox_offenders, known_version)
-                if blocked:
-                    logger.error(f'Refusing to add a sing-box core to "{db_node.name}" node: {blocked}')
-                    problems.append(f"core {core_id}: {blocked}")
                     continue
 
             try:

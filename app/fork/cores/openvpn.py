@@ -54,8 +54,7 @@ def generate_openvpn_pki(common_name: str = "PasarGuard-OpenVPN-CA") -> dict[str
     mirrors what easy-rsa produces for a typical OpenVPN deployment.
 
     Generated once per CoreConfig and stored inline as PEM/armored text in
-    CoreConfig.config["pki"] - the same "generate once, store inline" pattern
-    already used for the Hysteria2 TLS certificate in app/core/singbox.py.
+    CoreConfig.config["pki"].
     """
     now = datetime.now(UTC)
 
@@ -134,12 +133,12 @@ def generate_openvpn_pki(common_name: str = "PasarGuard-OpenVPN-CA") -> dict[str
 class OpenVPNConfig(dict):
     """AbstractCore implementation for OpenVPN.
 
-    Unlike Xray/sing-box (per-connection proxy cores with one process and
+    Unlike Xray (a per-connection proxy core with one process and
     many inbounds), OpenVPN has no single-process multi-listener mode - each
     configured "instance" (a protocol+port combination, e.g. UDP/1194 and
     TCP/443) is rendered and run as its own independent `openvpn` subprocess
-    by the node's backend/openvpn Go package. What XRayConfig/SingBoxConfig
-    call "inbounds" this class calls "instances" internally, but exposes
+    by the node's backend/openvpn Go package. What XRayConfig
+    calls "inbounds" this class calls "instances" internally, but exposes
     through the same AbstractCore `inbounds`/`inbounds_by_tag` properties so
     the rest of the panel (Host <-> inbound_tag resolution, subscription
     building) works unmodified - each instance tag is just another inbound
@@ -151,9 +150,7 @@ class OpenVPNConfig(dict):
     only a username/password per user (see app/models/proxy.py
     OpenVPNSettings). PKI is generated once via generate_openvpn_pki() and
     must already be present in the config dict by the time this class
-    validates it - construction here is side-effect-free, matching how
-    SingBoxConfig expects an already-provisioned TLS certificate rather than
-    generating one itself.
+    validates it - construction here is side-effect-free.
     """
 
     def __init__(

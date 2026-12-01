@@ -30,7 +30,6 @@ from app.db.crud.node import (
 )
 from app.db.crud.user import get_user_by_id, get_user_count_metric_stats
 from app.db.models import Node, NodeStatus
-from app.fork.cores.singbox_guard import singbox_index_keyed_inbounds, unsafe_singbox_node_message
 from app.fork.crud.node import CoreConfigMissing
 from app.fork.node_error_status import node_error_status
 from app.fork.operation.node_background_connects import (
@@ -671,8 +670,6 @@ class NodeOperation(NodeExtraCoresMixin, BaseOperation):
         logger.info(f'Connecting to "{db_node.name}" node')
         if core.type == CoreType.wg:
             type = service.BackendType.WIREGUARD
-        elif core.type == CoreType.singbox:
-            type = service.BackendType.SING_BOX
         elif core.type == CoreType.openvpn:
             type = service.BackendType.OPEN_VPN
         elif core.type == CoreType.l2tp:
@@ -694,20 +691,6 @@ class NodeOperation(NodeExtraCoresMixin, BaseOperation):
                     "old_status": old_status,
                 }
 
-        singbox_offenders = singbox_index_keyed_inbounds(core)
-        if singbox_offenders:
-            known_version = await _known_node_version(pg_node)
-            message = unsafe_singbox_node_message("This node's sing-box core", singbox_offenders, known_version)
-            if message:
-                logger.error(f'Refusing to start a sing-box core on "{db_node.name}": {message}')
-                return {
-                    "node_id": db_node.id,
-                    "status": NodeStatus.error,
-                    "message": message,
-                    "xray_version": "",
-                    "node_version": known_version,
-                    "old_status": old_status,
-                }
         note_connect_push(db_node.id, snapshot)
         NodeOperation._in_flight_connects.add(db_node.id)
 

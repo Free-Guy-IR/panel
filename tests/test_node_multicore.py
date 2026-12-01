@@ -43,8 +43,12 @@ def test_xray_is_not_a_multi_instance_backend():
     assert CoreType.xray not in _MULTI_INSTANCE_BACKENDS
 
 
+def test_a_singbox_core_has_no_backend_to_run_on():
+    assert CoreType.singbox not in _MULTI_INSTANCE_BACKENDS
+
+
 def test_every_other_core_type_can_run_alongside():
-    for core_type in (CoreType.wg, CoreType.singbox, CoreType.openvpn, CoreType.singbox, CoreType.l2tp):
+    for core_type in (CoreType.wg, CoreType.openvpn, CoreType.l2tp):
         assert core_type in _MULTI_INSTANCE_BACKENDS
 
 
@@ -66,7 +70,7 @@ async def test_a_failing_extra_core_is_reported_but_does_not_raise():
         async def node_version(self):
             return "0.7.4"
 
-    core = SimpleNamespace(type=CoreType.singbox, to_str=lambda: "{}")
+    core = SimpleNamespace(type=CoreType.openvpn, to_str=lambda: "{}")
     message = await NodeOperation._add_extra_cores(Node(), node(core_id=1, extra=[2]), [(2, core, [])])
     assert "core 2" in message and "boom" in message
 
@@ -79,12 +83,12 @@ async def test_an_already_running_backend_is_not_added_twice():
 
     class Node:
         async def list_backends(self):
-            return SimpleNamespace(types=[service.BackendType.SING_BOX])
+            return SimpleNamespace(types=[service.BackendType.OPEN_VPN])
 
         async def add_backend(self, **kwargs):
             added.append(kwargs)
 
-    core = SimpleNamespace(type=CoreType.singbox, to_str=lambda: "{}")
+    core = SimpleNamespace(type=CoreType.openvpn, to_str=lambda: "{}")
     message = await NodeOperation._add_extra_cores(Node(), node(core_id=1, extra=[2]), [(2, core, [])])
     assert message == ""
     assert added == []
@@ -108,7 +112,7 @@ async def test_a_running_backend_is_replaced_when_a_restart_is_requested():
 
     class Node:
         async def list_backends(self):
-            return SimpleNamespace(types=[service.BackendType.SING_BOX])
+            return SimpleNamespace(types=[service.BackendType.OPEN_VPN])
 
         async def remove_backend(self, backend_type, **_):
             calls.append(("remove", backend_type))
@@ -116,12 +120,12 @@ async def test_a_running_backend_is_replaced_when_a_restart_is_requested():
         async def add_backend(self, backend_type, **_):
             calls.append(("add", backend_type))
 
-    core = SimpleNamespace(type=CoreType.singbox, to_str=lambda: "{}")
+    core = SimpleNamespace(type=CoreType.openvpn, to_str=lambda: "{}")
     message = await NodeOperation._add_extra_cores(
         Node(), node(core_id=1, extra=[2]), [(2, core, [])], restart_running=True
     )
     assert message == ""
-    assert calls == [("remove", service.BackendType.SING_BOX), ("add", service.BackendType.SING_BOX)]
+    assert calls == [("remove", service.BackendType.OPEN_VPN), ("add", service.BackendType.OPEN_VPN)]
 
 
 @pytest.mark.asyncio
@@ -132,7 +136,7 @@ async def test_a_failed_backend_restart_is_reported_and_not_added():
 
     class Node:
         async def list_backends(self):
-            return SimpleNamespace(types=[service.BackendType.SING_BOX])
+            return SimpleNamespace(types=[service.BackendType.OPEN_VPN])
 
         async def remove_backend(self, backend_type, **_):
             raise RuntimeError("stuck")
@@ -140,7 +144,7 @@ async def test_a_failed_backend_restart_is_reported_and_not_added():
         async def add_backend(self, **kwargs):
             added.append(kwargs)
 
-    core = SimpleNamespace(type=CoreType.singbox, to_str=lambda: "{}")
+    core = SimpleNamespace(type=CoreType.openvpn, to_str=lambda: "{}")
     message = await NodeOperation._add_extra_cores(
         Node(), node(core_id=1, extra=[2]), [(2, core, [])], restart_running=True
     )

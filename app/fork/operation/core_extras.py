@@ -6,13 +6,6 @@ from sqlalchemy.exc import DBAPIError
 from app.db import AsyncSession
 from app.db.crud.wireguard import ensure_wireguard_subnet_pools
 from app.db.models import CoreConfig, Node, node_additional_cores_association
-from app.fork.cores.singbox_guard import (
-    domain_rule_line_break_message,
-    singbox_core_subject,
-    unsafe_singbox_core_message,
-    unsafe_singbox_core_nodes_message,
-)
-from app.fork.crud.core import get_node_versions_by_core
 from app.fork.proxy_secrets.errors import describe_failure
 from app.fork.proxy_secrets.locks import (
     NamedLockMissing,
@@ -50,28 +43,6 @@ async def ensure_wireguard_pools_unless_the_lock_is_busy(db: AsyncSession) -> No
 def apply_l2tp_core_config(core) -> None:
     if core.type == CoreType.l2tp:
         core.config = ensure_l2tp_core_material(core.config)
-
-
-async def guard_singbox_user_accounting(db: AsyncSession, core, core_id: int | None = None) -> None:
-    core_name = getattr(core, "name", None)
-    message = unsafe_singbox_core_message(core.type, core_name, core.config)
-    if message:
-        raise ValueError(message)
-    if core_id is None:
-        return
-    message = unsafe_singbox_core_nodes_message(
-        core.type, core_name, core.config, await get_node_versions_by_core(db, core_id)
-    )
-    if message:
-        raise ValueError(message)
-
-
-def guard_singbox_domain_rules(core, stored_type=None) -> None:
-    if (core.type or stored_type) != CoreType.singbox:
-        return
-    message = domain_rule_line_break_message(singbox_core_subject(getattr(core, "name", None)), core.config)
-    if message:
-        raise ValueError(message)
 
 
 async def _hold_core_rows(db: AsyncSession, core_ids: list[int]) -> None:
