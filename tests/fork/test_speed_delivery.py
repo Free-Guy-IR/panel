@@ -29,11 +29,11 @@ from tests.fork.speed_helpers import (
 )
 
 TRANSIENT_ERRORS = [
-    (500, "backend not initialized"),
-    (503, "core is not started yet"),
-    (503, "unknown ip"),
-    (403, "node is controlled by another client"),
-    (-1, "Request timed out"),
+    (500, "backend not initialized", speed_push.NODE_FAILED),
+    (503, "core is not started yet", speed_push.NODE_FAILED),
+    (503, "unknown ip", speed_push.NODE_FAILED),
+    (403, "node is controlled by another client", speed_push.NODE_DECLINED),
+    (-1, "Request timed out", speed_push.NODE_UNREACHABLE),
 ]
 
 
@@ -147,13 +147,13 @@ async def test_a_push_reaches_every_supporting_node_and_records_each_answer(flee
     assert states[(node_ids[1], users[0])].state == "applied"
     refused = states[(node_ids[1], users[1])]
     assert refused.state == "not_applied"
-    assert refused.reason == "revision must not be zero"
+    assert refused.reason == speed_push.NODE_REFUSED_CAP
     assert refused.attempts == 1
     assert refused.next_attempt_at.replace(tzinfo=UTC) > fleet.clock
 
 
-@pytest.mark.parametrize(("code", "detail"), TRANSIENT_ERRORS)
-async def test_transient_node_errors_leave_the_cap_not_applied_and_it_lands_on_retry(fleet, code, detail):
+@pytest.mark.parametrize(("code", "detail", "category"), TRANSIENT_ERRORS)
+async def test_transient_node_errors_leave_the_cap_not_applied_and_it_lands_on_retry(fleet, code, detail, category):
     (user_id,) = await _users(fleet, 1)
     (node_id,) = await _nodes(fleet, 1)
     node = SpeedNode()
@@ -167,7 +167,8 @@ async def test_transient_node_errors_leave_the_cap_not_applied_and_it_lands_on_r
 
     failed = (await _states([node_id], [user_id]))[(node_id, user_id)]
     assert failed.state == "not_applied"
-    assert detail in failed.reason
+    assert failed.reason == category
+    assert detail not in failed.reason
     assert failed.next_attempt_at is None
 
     node.error = None
@@ -195,7 +196,7 @@ async def test_a_rejected_entry_backs_off_instead_of_spinning(fleet):
     assert len(node.requests) == 2
     retried = (await _states([node_id], [user_id]))[(node_id, user_id)]
     assert retried.attempts == 2
-    assert retried.reason == "store is read-only"
+    assert retried.reason == speed_push.NODE_REFUSED_CAP
 
 
 async def test_a_late_success_of_an_older_push_never_marks_a_newer_cap_applied(fleet):

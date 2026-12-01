@@ -61,11 +61,11 @@ class SpeedLevelRef(BaseModel):
 
 class NodeCapStateResponse(BaseModel):
     node_id: int
-    node_name: str
-    state: CapState
+    node_name: str | None
+    state: CapState | None
     reason: str | None
     confirmed_at: datetime | None
-    uncapped_backends: list[str]
+    uncapped_backends: list[str] | None
 
 
 class UserSpeedResponse(BaseModel):

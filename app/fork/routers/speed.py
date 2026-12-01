@@ -124,9 +124,30 @@ async def _requested_scope(db: AsyncSession, scope: SpeedScopePayload | None) ->
     return speed_crud.Scope(nodes, tags)
 
 
-async def _user_speed(db: AsyncSession, username: str, user_id: int) -> UserSpeedResponse:
+def _may(admin: AdminDetails, resource: str, action: str) -> bool:
+    try:
+        enforce_permission(admin, resource, action)
+    except PermissionDenied:
+        return False
+    return True
+
+
+def _node_row(node: speed_crud.NodeCapView, names: bool, states: bool) -> NodeCapStateResponse:
+    return NodeCapStateResponse(
+        node_id=node.node_id,
+        node_name=node.node_name if names else None,
+        state=node.state if states else None,
+        reason=node.reason if states else None,
+        confirmed_at=node.confirmed_at if states else None,
+        uncapped_backends=node.uncapped_backends if states else None,
+    )
+
+
+async def _user_speed(db: AsyncSession, username: str, user_id: int, admin: AdminDetails) -> UserSpeedResponse:
     view = await speed_crud.user_cap_view(db, user_id, await _core_reach())
     level = view.level
+    states = _may(admin, "nodes", "read")
+    names = states or _may(admin, "nodes", "read_simple")
     return UserSpeedResponse(
         username=username,
         level=SpeedLevelRef(id=level.id, name=level.name) if level is not None else None,
@@ -134,17 +155,7 @@ async def _user_speed(db: AsyncSession, username: str, user_id: int) -> UserSpee
         up_mbps=level.up_mbps if level is not None else None,
         cap_revision=view.cap_revision,
         scope=_scope_response(view.scope),
-        per_node=[
-            NodeCapStateResponse(
-                node_id=node.node_id,
-                node_name=node.node_name,
-                state=node.state,
-                reason=node.reason,
-                confirmed_at=node.confirmed_at,
-                uncapped_backends=node.uncapped_backends,
-            )
-            for node in view.per_node
-        ],
+        per_node=[_node_row(node, names, states) for node in view.per_node],
     )
 
 
@@ -269,7 +280,7 @@ async def assign_speed_level(
         await _refuse(db, status.HTTP_409_CONFLICT, LEVEL_REMOVED)
     if entries:
         speed_push.schedule_push(entries)
-    return await _user_speed(db, name, user_id)
+    return await _user_speed(db, name, user_id, admin)
 
 
 @router.get("/users/{username}/speed", response_model=UserSpeedResponse)
@@ -288,4 +299,4 @@ async def get_user_speed(
         load_groups=False,
         scope_action="read",
     )
-    return await _user_speed(db, db_user.username, db_user.id)
+    return await _user_speed(db, db_user.username, db_user.id, admin)

@@ -11,7 +11,7 @@ from app.fork.crud import speed as speed_crud
 from app.fork.crud.speed import DeliveryResult, Outcome
 from app.fork.operation.node_connect_generation import connect_generation
 from app.fork.operation.node_extras import _connect_lock
-from app.fork.operation.node_messages import describe_error
+from app.fork.operation.node_messages import describe_error, scrub_credentials
 from app.fork.speed_wire import (
     SpeedEntry,
     bridge_speaks_entry_points,
@@ -32,6 +32,13 @@ RECONCILE_CONCURRENCY = 5
 NODE_RECONCILE_TIMEOUT_SECONDS = 45.0
 NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
 NO_ENTRY_POINT_SUPPORT = "this panel's node bridge cannot limit a cap to entry points yet"
+NODE_UNSUPPORTED = "the node does not support speed caps"
+NODE_UNREACHABLE = "the node could not be reached"
+NODE_FAILED = "the node could not apply the caps"
+NODE_DECLINED = "the node turned the request down"
+NODE_SILENT = "the node sent no answer"
+NODE_REFUSED_CAP = "the node refused this cap"
+SEND_FAILED = "the caps could not be sent to the node"
 
 logger = get_logger("speed-caps")
 
@@ -179,17 +186,24 @@ async def send_set_user_speeds(
         response = await method(request, timeout=SET_USER_SPEEDS_TIMEOUT_SECONDS)
     except NodeAPIError as exc:
         if exc.code in UNSUPPORTED_CODES:
-            raise SpeedCapUnsupported(f"the node does not support speed caps ({exc.code}: {exc.detail})") from exc
+            raise SpeedCapUnsupported(NODE_UNSUPPORTED) from exc
         raise
     if response is None:
         raise SpeedCapNoAnswer("the node sent no answer to SetUserSpeeds")
     return response
 
 
-def _failure(exc: BaseException) -> str:
-    if isinstance(exc, NodeAPIError):
-        return f"the node did not take the caps ({exc.code}: {exc.detail})"
-    return f"the node did not take the caps ({describe_error(exc)})"
+def _failure(node_id: int, exc: BaseException) -> str:
+    logger.warning(f"node {node_id} did not take the speed caps: {describe_error(exc)}")
+    if isinstance(exc, SpeedCapNoAnswer):
+        return NODE_SILENT
+    if not isinstance(exc, NodeAPIError):
+        return SEND_FAILED
+    if exc.code <= 0:
+        return NODE_UNREACHABLE
+    if exc.code >= 500:
+        return NODE_FAILED
+    return NODE_DECLINED
 
 
 async def _healthy(pg_node) -> bool:
@@ -218,19 +232,21 @@ async def _counter() -> int:
         return await speed_crud.read_commit_revision(db)
 
 
-def _rejections(entries: Sequence[SpeedEntry], response) -> dict[str, str]:
+def _rejections(node_id: int, entries: Sequence[SpeedEntry], response) -> dict[str, str]:
     listed = {entry.email for entry in entries}
-    return {
-        rejection.email: rejection.reason or "the node refused this cap"
-        for rejection in response.rejected
-        if rejection.email in listed
-    }
+    refused = [rejection for rejection in response.rejected if rejection.email in listed]
+    if refused:
+        first = refused[0]
+        logger.warning(
+            f"node {node_id} refused {len(refused)} speed cap(s); user {first.email}: {scrub_credentials(first.reason)}"
+        )
+    return {rejection.email: NODE_REFUSED_CAP for rejection in refused}
 
 
 def _answered(
-    entries: Sequence[SpeedEntry], response, *, snapshot_revision: int = 0, acknowledged: bool = True
+    node_id: int, entries: Sequence[SpeedEntry], response, *, snapshot_revision: int = 0, acknowledged: bool = True
 ) -> list[Outcome]:
-    refused = _rejections(entries, response)
+    refused = _rejections(node_id, entries, response)
     stale = set(response.stale)
     outcomes = []
     for entry in entries:
@@ -275,11 +291,11 @@ async def _deliver(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> Deli
         await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, str(exc)))
         return DeliveryResult.unsupported
     except Exception as exc:
-        await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(exc)))
+        await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(node_id, exc)))
         return DeliveryResult.transient
     _state.note_support(node_id, True)
     ahead = await _ahead(node_id, response)
-    await _record(node_id, _answered(entries, response, acknowledged=not ahead))
+    await _record(node_id, _answered(node_id, entries, response, acknowledged=not ahead))
     if response.stale and not ahead:
         logger.info(
             f"node {node_id} already held {len(response.stale)} of these speed-cap revisions; "
@@ -322,13 +338,13 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
         return DeliveryResult.unsupported
     except Exception as exc:
         _state.snapshot_failed(node_id)
-        await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(exc)))
+        await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(node_id, exc)))
         return DeliveryResult.transient
     if await _ahead(node_id, response):
-        await _record(node_id, _answered(entries, response, acknowledged=False))
+        await _record(node_id, _answered(node_id, entries, response, acknowledged=False))
         return DeliveryResult.transient
     _state.mark_reconciled(node_id, True)
-    await _record(node_id, _answered(entries, response, snapshot_revision=snapshot_revision))
+    await _record(node_id, _answered(node_id, entries, response, snapshot_revision=snapshot_revision))
     try:
         async with _state.database, GetDB() as db:
             await speed_crud.forget_covered_removals(db, node_id, snapshot_revision)
@@ -344,9 +360,7 @@ async def _push_node(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> No
     entries = [entry.for_node(node_id) for entry in entries]
     async with _state.lock(node_id):
         if _state.known_unsupported(node_id):
-            await _record(
-                node_id, _outcomes(entries, DeliveryResult.unsupported, "the node does not support speed caps")
-            )
+            await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, NODE_UNSUPPORTED))
             return
         for start in range(0, len(entries), SCOPED_CHUNK):
             if await _deliver(node_id, pg_node, entries[start : start + SCOPED_CHUNK]) != DeliveryResult.accepted:
