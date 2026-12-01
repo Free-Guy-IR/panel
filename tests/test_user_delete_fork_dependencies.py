@@ -10,6 +10,7 @@ from app.db import base
 from app.db.crud.user import _USER_DEPENDENT_MODELS, remove_user, remove_users
 from app.db.models import (
     NextPlan,
+    Node,
     NodeUserUsage,
     NotificationReminder,
     ReminderType,
@@ -22,6 +23,7 @@ from app.db.models import (
 from app.fork.models.connection import ConnectionRestriction, UserConnectionLimit, UserConnectionState
 from app.fork.models.pending_user_resync import PendingUserResync
 from app.fork.models.proxy_secret_claim import ProxySecretClaim
+from app.fork.models.speed import PerNodeCapStatus, SpeedLevel, UserSpeedAssignment
 from app.jobs.record_usages import build_node_user_usage_upsert
 
 CASCADED_MODELS = (
@@ -36,6 +38,8 @@ CASCADED_MODELS = (
     ConnectionRestriction,
     UserConnectionState,
     PendingUserResync,
+    UserSpeedAssignment,
+    PerNodeCapStatus,
 )
 USAGE_HOUR = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -69,7 +73,17 @@ async def sqlite_db(request):
 
 async def _user_with_every_dependent(db, username: str) -> User:
     user = User(username=username, proxy_settings={})
-    db.add(user)
+    level = SpeedLevel(name=f"level-{username}", down_mbps=10)
+    node = Node(
+        name=f"node-{username}",
+        address="node.invalid",
+        port=62050,
+        api_port=62051,
+        server_ca="unused",
+        api_key=None,
+        core_config_id=None,
+    )
+    db.add_all([user, level, node])
     await db.flush()
     db.add_all(
         [
@@ -84,6 +98,8 @@ async def _user_with_every_dependent(db, username: str) -> User:
             ConnectionRestriction(user_id=user.id),
             UserConnectionState(user_id=user.id),
             PendingUserResync(user_id=user.id, token="t" * 32, requested_at=USAGE_HOUR),
+            UserSpeedAssignment(user_id=user.id, level_id=level.id, cap_revision=1),
+            PerNodeCapStatus(node_id=node.id, user_id=user.id, state="applied", revision=1),
             ProxySecretClaim(kind="vless", digest="d" * 64, user_id=user.id, claimed_at=USAGE_HOUR),
         ]
     )

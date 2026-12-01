@@ -154,6 +154,9 @@ class RecordingNode(PasarGuardNode):
     async def list_backends(self, timeout=None):
         return None
 
+    async def set_user_speeds(self, request, timeout=None):
+        return None
+
     async def _check_node_health(self):
         return None
 

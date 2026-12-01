@@ -4,6 +4,7 @@ from app.fork.models.node_stat_ack import NodeStatAck
 from app.fork.models.pending_node_removal import PendingNodeRemoval
 from app.fork.models.pending_user_resync import PendingUserResync
 from app.fork.models.proxy_secret_claim import ProxySecretClaim
+from app.fork.models.speed import PerNodeCapStatus, SpeedCommitCounter, SpeedLevel, UserSpeedAssignment
 
 __all__ = [
     "ConnectionRestriction",
@@ -13,9 +14,13 @@ __all__ = [
     "NodeStatAck",
     "PendingNodeRemoval",
     "PendingUserResync",
+    "PerNodeCapStatus",
     "ProxySecretClaim",
+    "SpeedCommitCounter",
+    "SpeedLevel",
     "UserConnectionLimit",
     "UserConnectionState",
+    "UserSpeedAssignment",
     "node_additional_cores_association",
 ]
 

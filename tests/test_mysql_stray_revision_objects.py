@@ -74,6 +74,7 @@ DOWNGRADE_CUTS = (
     ("e79833e2a0b2", "DROP TABLE proxy_secret_claims"),
     ("e5a7c3f9b214", "DROP TABLE node_outbound_usages"),
     ("630e70c7172b", "DROP INDEX ix_node_retirements_next_attempt_at ON node_retirements"),
+    ("491d5e850252", "DROP TABLE fork_speed_commit_counter"),
 )
 
 mysql_only = pytest.mark.skipif(

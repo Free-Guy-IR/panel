@@ -63,6 +63,7 @@ from app.fork.crud.user_locks import (
 from app.fork.models.connection import ConnectionRestriction, UserConnectionLimit, UserConnectionState
 from app.fork.models.pending_user_resync import PendingUserResync
 from app.fork.models.proxy_secret_claim import ProxySecretClaim
+from app.fork.models.speed import PerNodeCapStatus, UserSpeedAssignment
 from app.fork.operation.usage_guard import execute_with_statement_timeout
 from app.models.proxy import ProxyTable, VlessSettings
 from app.models.stats import (
@@ -1269,6 +1270,8 @@ _USER_DEPENDENT_MODELS = (
     ConnectionRestriction,
     UserConnectionState,
     PendingUserResync,
+    UserSpeedAssignment,
+    PerNodeCapStatus,
 )
 
 

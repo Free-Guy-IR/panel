@@ -363,6 +363,9 @@ class NodeExtraCoresMixin:
         held=None,
         running: set | None = None,
     ) -> str:
+        from app.fork.operation.speed_push import request_speed_reconcile
+
+        request_speed_reconcile(db_node.id)
         if not extra_cores:
             return ""
 

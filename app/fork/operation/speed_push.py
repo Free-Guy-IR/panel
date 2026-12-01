@@ -1,0 +1,346 @@
+import asyncio
+import time
+from collections.abc import Sequence
+from datetime import UTC, datetime
+
+from PasarGuardNodeBridge import Health, NodeAPIError
+
+from app.db import GetDB
+from app.db.base import begin_immediate_if_sqlite
+from app.fork.crud import speed as speed_crud
+from app.fork.crud.speed import DeliveryResult, Outcome
+from app.fork.operation.node_connect_generation import connect_generation
+from app.fork.operation.node_extras import _connect_lock
+from app.fork.operation.node_messages import describe_error
+from app.fork.speed_wire import SpeedEntry, bridge_speaks_speed_caps, set_user_speeds_request
+from app.node import node_manager
+from app.utils.logger import get_logger
+from config import runtime_settings
+
+UNSUPPORTED_CODES = frozenset({404, 405, 501})
+SCOPED_CHUNK = 1000
+PENDING_ROUNDS = 20
+RECONCILE_INTERVAL_SECONDS = 300.0
+HEAL_SPACING_SECONDS = 10.0
+NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
+
+logger = get_logger("speed-caps")
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+monotonic = time.monotonic
+
+
+class SpeedCapUnsupported(Exception):
+    pass
+
+
+class SpeedCapNoAnswer(Exception):
+    pass
+
+
+class DeliveryState:
+    def __init__(self) -> None:
+        self.reconciled: dict[int, tuple[int, float]] = {}
+        self.supported: dict[int, tuple[int, bool]] = {}
+        self.requested: set[int] = set()
+        self.locks: dict[int, asyncio.Lock] = {}
+        self.wake: asyncio.Event | None = None
+        self.pushes: set[asyncio.Task] = set()
+        self.writes = asyncio.Lock()
+        self.heal_due: dict[int, int] = {}
+        self.healed_at: dict[int, float] = {}
+
+    def lock(self, node_id: int) -> asyncio.Lock:
+        held = self.locks.get(node_id)
+        if held is None:
+            held = self.locks[node_id] = asyncio.Lock()
+        return held
+
+    def note_support(self, node_id: int, supported: bool) -> None:
+        self.supported[node_id] = (connect_generation(node_id), supported)
+
+    def known_unsupported(self, node_id: int) -> bool:
+        known = self.supported.get(node_id)
+        return known is not None and known[0] == connect_generation(node_id) and not known[1]
+
+    def mark_reconciled(self, node_id: int, supported: bool) -> None:
+        self.reconciled[node_id] = (connect_generation(node_id), monotonic())
+        self.note_support(node_id, supported)
+        self.requested.discard(node_id)
+
+    def owe_heal(self, node_id: int, high_water: int) -> None:
+        self.heal_due[node_id] = max(self.heal_due.get(node_id, 0), high_water)
+
+    def heal_ready(self, node_id: int) -> bool:
+        if node_id not in self.heal_due:
+            return False
+        last = self.healed_at.get(node_id)
+        return last is None or monotonic() - last >= HEAL_SPACING_SECONDS
+
+    def needs_snapshot(self, node_id: int) -> bool:
+        if node_id in self.requested:
+            return True
+        done = self.reconciled.get(node_id)
+        if done is None or done[0] != connect_generation(node_id):
+            return True
+        return monotonic() - done[1] >= RECONCILE_INTERVAL_SECONDS
+
+
+_state = DeliveryState()
+
+
+def request_speed_reconcile(node_id: int) -> None:
+    _state.requested.add(node_id)
+    if _state.wake is not None:
+        _state.wake.set()
+
+
+def wake_event() -> asyncio.Event:
+    if _state.wake is None:
+        _state.wake = asyncio.Event()
+    return _state.wake
+
+
+async def send_set_user_speeds(
+    pg_node, entries: Sequence[SpeedEntry], *, replace_all: bool = False, snapshot_revision: int = 0
+):
+    method = getattr(pg_node, "set_user_speeds", None)
+    if method is None or not bridge_speaks_speed_caps():
+        raise SpeedCapUnsupported(NO_BRIDGE_SUPPORT)
+    request = set_user_speeds_request(entries, replace_all=replace_all, snapshot_revision=snapshot_revision)
+    try:
+        response = await method(request)
+    except NodeAPIError as exc:
+        if exc.code in UNSUPPORTED_CODES:
+            raise SpeedCapUnsupported(f"the node does not support speed caps ({exc.code}: {exc.detail})") from exc
+        raise
+    if response is None:
+        raise SpeedCapNoAnswer("the node sent no answer to SetUserSpeeds")
+    return response
+
+
+def _failure(exc: BaseException) -> str:
+    if isinstance(exc, NodeAPIError):
+        return f"the node did not take the caps ({exc.code}: {exc.detail})"
+    return f"the node did not take the caps ({describe_error(exc)})"
+
+
+async def _healthy(pg_node) -> bool:
+    try:
+        return await pg_node.get_health() == Health.HEALTHY
+    except Exception:
+        return False
+
+
+async def _record(node_id: int, outcomes: list[Outcome]) -> None:
+    try:
+        async with _state.writes, GetDB() as db:
+            await begin_immediate_if_sqlite(db)
+            await speed_crud.record_outcomes(db, node_id, outcomes, utcnow())
+            await db.commit()
+    except Exception as exc:
+        logger.warning(f"speed caps for node {node_id} were sent but their state was not recorded: {exc}")
+
+
+def _outcomes(entries: Sequence[SpeedEntry], result: DeliveryResult, reason: str | None = None) -> list[Outcome]:
+    return [Outcome(speed_crud.user_id_of(entry), entry, result, reason) for entry in entries]
+
+
+async def _counter() -> int:
+    async with GetDB() as db:
+        return await speed_crud.read_commit_revision(db)
+
+
+def _rejections(entries: Sequence[SpeedEntry], response) -> dict[str, str]:
+    listed = {entry.email for entry in entries}
+    return {
+        rejection.email: rejection.reason or "the node refused this cap"
+        for rejection in response.rejected
+        if rejection.email in listed
+    }
+
+
+def _answered(
+    entries: Sequence[SpeedEntry], response, *, snapshot_revision: int = 0, acknowledged: bool = True
+) -> list[Outcome]:
+    refused = _rejections(entries, response)
+    stale = set(response.stale)
+    outcomes = []
+    for entry in entries:
+        user_id = speed_crud.user_id_of(entry)
+        if entry.email in refused:
+            outcomes.append(Outcome(user_id, entry, DeliveryResult.rejected, refused[entry.email]))
+        elif acknowledged and entry.email not in stale:
+            confirmed = max(entry.revision, snapshot_revision)
+            outcomes.append(Outcome(user_id, entry, DeliveryResult.accepted, confirmed_revision=confirmed))
+    return outcomes
+
+
+async def _ahead(node_id: int, response) -> bool:
+    counter = await _counter()
+    if response.high_water <= counter:
+        return False
+    logger.warning(
+        f"node {node_id} holds speed-cap revision {response.high_water}, above the panel counter {counter}; "
+        "sending the node a healing snapshot"
+    )
+    _state.owe_heal(node_id, response.high_water)
+    return True
+
+
+async def _deliver(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> DeliveryResult:
+    try:
+        response = await send_set_user_speeds(pg_node, entries)
+    except SpeedCapUnsupported as exc:
+        _state.note_support(node_id, False)
+        await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, str(exc)))
+        return DeliveryResult.unsupported
+    except Exception as exc:
+        await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(exc)))
+        return DeliveryResult.transient
+    _state.note_support(node_id, True)
+    ahead = await _ahead(node_id, response)
+    await _record(node_id, _answered(entries, response, acknowledged=not ahead))
+    if response.stale and not ahead:
+        logger.info(
+            f"node {node_id} already held {len(response.stale)} of these speed-cap revisions; "
+            "sending the node a healing snapshot"
+        )
+        _state.owe_heal(node_id, response.high_water)
+    if ahead or response.stale:
+        if _state.heal_ready(node_id):
+            await _heal(node_id, pg_node)
+        return DeliveryResult.transient
+    return DeliveryResult.accepted
+
+
+async def _heal(node_id: int, pg_node) -> DeliveryResult:
+    high_water = _state.heal_due.pop(node_id, 0)
+    _state.healed_at[node_id] = monotonic()
+    async with _state.writes, GetDB() as db:
+        await begin_immediate_if_sqlite(db)
+        snapshot_revision, entries = await speed_crud.healing_snapshot(db, high_water)
+        await db.commit()
+    result = await _replace_all(node_id, pg_node, snapshot_revision, entries)
+    if result == DeliveryResult.transient:
+        _state.owe_heal(node_id, high_water)
+    return result
+
+
+async def _send_snapshot(node_id: int, pg_node) -> DeliveryResult:
+    async with GetDB() as db:
+        snapshot_revision, entries = await speed_crud.speed_snapshot(db)
+    return await _replace_all(node_id, pg_node, snapshot_revision, entries)
+
+
+async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: Sequence[SpeedEntry]) -> DeliveryResult:
+    try:
+        response = await send_set_user_speeds(pg_node, entries, replace_all=True, snapshot_revision=snapshot_revision)
+    except SpeedCapUnsupported as exc:
+        _state.mark_reconciled(node_id, False)
+        await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, str(exc)))
+        return DeliveryResult.unsupported
+    except Exception as exc:
+        await _record(node_id, _outcomes(entries, DeliveryResult.transient, _failure(exc)))
+        return DeliveryResult.transient
+    if await _ahead(node_id, response):
+        await _record(node_id, _answered(entries, response, acknowledged=False))
+        return DeliveryResult.transient
+    _state.mark_reconciled(node_id, True)
+    await _record(node_id, _answered(entries, response, snapshot_revision=snapshot_revision))
+    try:
+        async with _state.writes, GetDB() as db:
+            await speed_crud.forget_covered_removals(db, node_id, snapshot_revision)
+            await db.commit()
+    except Exception as exc:
+        logger.warning(f"node {node_id} took the speed-cap snapshot but its covered removals stay listed: {exc}")
+    return DeliveryResult.accepted
+
+
+async def _push_node(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> None:
+    if not await _healthy(pg_node):
+        return
+    async with _state.lock(node_id):
+        if _state.known_unsupported(node_id):
+            await _record(
+                node_id, _outcomes(entries, DeliveryResult.unsupported, "the node does not support speed caps")
+            )
+            return
+        for start in range(0, len(entries), SCOPED_CHUNK):
+            if await _deliver(node_id, pg_node, entries[start : start + SCOPED_CHUNK]) != DeliveryResult.accepted:
+                return
+
+
+async def push_entries(entries: Sequence[SpeedEntry]) -> None:
+    if not entries:
+        return
+    nodes = list((await node_manager.get_nodes()).items())
+    results = await asyncio.gather(
+        *(_push_node(node_id, pg_node, list(entries)) for node_id, pg_node in nodes), return_exceptions=True
+    )
+    for (node_id, _), result in zip(nodes, results, strict=True):
+        if isinstance(result, BaseException):
+            logger.warning(f"speed caps were not pushed to node {node_id} and wait for the reconcile job: {result}")
+
+
+async def _push_quietly(entries: list[SpeedEntry]) -> None:
+    try:
+        await push_entries(entries)
+    except Exception as exc:
+        logger.warning(f"speed caps wait for the reconcile job after a failed push: {exc}")
+
+
+def schedule_push(entries: Sequence[SpeedEntry]) -> None:
+    if not entries or not runtime_settings.role.runs_node:
+        return
+    task = asyncio.create_task(_push_quietly(list(entries)), name="speed-cap-push")
+    _state.pushes.add(task)
+    task.add_done_callback(_state.pushes.discard)
+
+
+async def cancel_pushes() -> None:
+    running = list(_state.pushes)
+    for task in running:
+        task.cancel()
+    if running:
+        await asyncio.gather(*running, return_exceptions=True)
+
+
+async def _pending(node_id: int) -> list[SpeedEntry]:
+    async with GetDB() as db:
+        return await speed_crud.pending_for_node(db, node_id, utcnow(), SCOPED_CHUNK)
+
+
+async def _reconcile_node(node_id: int, pg_node) -> None:
+    if _connect_lock(node_id).locked() or not await _healthy(pg_node):
+        return
+    async with _state.lock(node_id):
+        if _state.heal_ready(node_id):
+            await _heal(node_id, pg_node)
+            return
+        if node_id in _state.heal_due:
+            return
+        if _state.needs_snapshot(node_id):
+            await _send_snapshot(node_id, pg_node)
+            return
+        if _state.known_unsupported(node_id):
+            return
+        for _ in range(PENDING_ROUNDS):
+            entries = await _pending(node_id)
+            if not entries or await _deliver(node_id, pg_node, entries) != DeliveryResult.accepted:
+                return
+            if len(entries) < SCOPED_CHUNK:
+                return
+
+
+async def run_speed_reconcile() -> None:
+    nodes = list((await node_manager.get_nodes()).items())
+    for node_id, pg_node in nodes:
+        try:
+            await _reconcile_node(node_id, pg_node)
+        except Exception as exc:
+            logger.warning(f"speed caps for node {node_id} were not reconciled this round: {exc}")

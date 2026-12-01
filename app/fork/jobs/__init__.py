@@ -14,6 +14,7 @@ FORK_JOB_MODULES = (
     "node_removals",
     "node_retirement",
     "pending_user_resync",
+    "speed_reconcile",
 )
 
 __all__ = [

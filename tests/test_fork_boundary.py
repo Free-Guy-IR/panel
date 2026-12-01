@@ -70,7 +70,18 @@ NON_CONNECTION_LIMIT_FORK_ENDPOINTS = frozenset(
     }
 )
 
-EXPECTED_FORK_ENDPOINTS = CONNECTION_LIMIT_ENDPOINTS | NON_CONNECTION_LIMIT_FORK_ENDPOINTS
+SPEED_CAP_ENDPOINTS = frozenset(
+    {
+        ("/api/fork/speed-levels", "GET"),
+        ("/api/fork/speed-levels", "POST"),
+        ("/api/fork/speed-levels/{level_id}", "PUT"),
+        ("/api/fork/speed-levels/{level_id}", "DELETE"),
+        ("/api/fork/users/{username}/speed-level", "PUT"),
+        ("/api/fork/users/{username}/speed", "GET"),
+    }
+)
+
+EXPECTED_FORK_ENDPOINTS = CONNECTION_LIMIT_ENDPOINTS | NON_CONNECTION_LIMIT_FORK_ENDPOINTS | SPEED_CAP_ENDPOINTS
 
 AUTHENTICATION_DEPENDENCIES = frozenset(
     {

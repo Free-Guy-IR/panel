@@ -9,6 +9,7 @@ FORK_ROUTER_MODULES = (
     ("connection_limit", "connection_limit"),
     ("core", "fork_core"),
     ("node", "fork_node"),
+    ("speed", "fork_speed"),
     ("subscription", "fork_subscription"),
     ("user", "fork_user"),
 )

@@ -79,6 +79,14 @@ REVISION_OBJECTS = (
         ("node_retirements",),
         (("node_retirements", "ix_node_retirements_next_attempt_at", ("next_attempt_at",)),),
     ),
+    (
+        "491d5e850252",
+        ("fork_speed_level", "fork_user_speed_assignment", "fork_node_cap_status", "fork_speed_commit_counter"),
+        (
+            ("fork_user_speed_assignment", "ix_fork_user_speed_assignment_level_id", ("level_id",)),
+            ("fork_node_cap_status", "ix_fork_node_cap_status_user_id", ("user_id",)),
+        ),
+    ),
 )
 REVISION_COLUMNS = (
     ("f0420da90ff1", (("settings", "cleanup"),)),
@@ -569,7 +577,31 @@ def _backfill_proxy_secret_claims(connection: Connection, _table, module) -> Non
     module._backfill(connection)
 
 
-TABLE_REFILLS = {"named_locks": _seed_named_locks, "proxy_secret_claims": _backfill_proxy_secret_claims}
+SPEED_REVISION_SOURCES = (
+    ("fork_user_speed_assignment", "cap_revision"),
+    ("fork_node_cap_status", "revision"),
+    ("fork_node_cap_status", "confirmed_revision"),
+)
+
+
+def _seed_speed_counter(connection: Connection, table, module) -> None:
+    present = set(inspect(connection).get_table_names())
+    quote = connection.dialect.identifier_preparer.quote
+    stored = [
+        connection.exec_driver_sql(f"SELECT MAX({quote(column)}) FROM {quote(source)}").scalar() or 0
+        for source, column in SPEED_REVISION_SOURCES
+        if source in present
+    ]
+    seed = module.counter_row()
+    seed["value"] = max([seed["value"], *stored])
+    connection.execute(table.insert(), [seed])
+
+
+TABLE_REFILLS = {
+    "named_locks": _seed_named_locks,
+    "proxy_secret_claims": _backfill_proxy_secret_claims,
+    "fork_speed_commit_counter": _seed_speed_counter,
+}
 TABLE_SERVER_DEFAULTS = {"admin_passkeys": {"sign_count": "0", "name": "Passkey"}}
 
 
