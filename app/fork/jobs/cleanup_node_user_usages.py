@@ -1,9 +1,10 @@
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 from sqlalchemy import delete, select
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from app import scheduler
-from app.db import GetDB
 from app.db.models import NodeUserUsage
 from app.utils.logger import get_logger
 from config import job_settings, runtime_settings
@@ -17,6 +18,19 @@ DELETE_CHUNK = 5_000
 MAX_PER_RUN = 200_000
 
 
+async def _delete_expired_chunk(cutoff: datetime, conn: AsyncConnection) -> int:
+    # Select the ids first: a bare DELETE ... LIMIT is not portable
+    # across the three dialects this panel supports.
+    ids = (
+        (await conn.execute(select(NodeUserUsage.id).where(NodeUserUsage.created_at < cutoff).limit(DELETE_CHUNK)))
+        .scalars()
+        .all()
+    )
+    if ids:
+        await conn.execute(delete(NodeUserUsage).where(NodeUserUsage.id.in_(ids)))
+    return len(ids)
+
+
 async def cleanup_node_user_usages():
     """Drop per-user, per-node usage history past the retention window.
 
@@ -28,31 +42,17 @@ async def cleanup_node_user_usages():
     if retention_days <= 0:
         return
 
+    from app.jobs.record_usages import run_in_retried_transaction
+
     cutoff = datetime.now(UTC) - timedelta(days=retention_days)
     deleted = 0
 
-    async with GetDB() as db:
-        while deleted < MAX_PER_RUN:
-            # Select the ids first: a bare DELETE ... LIMIT is not portable
-            # across the three dialects this panel supports.
-            ids = (
-                (
-                    await db.execute(
-                        select(NodeUserUsage.id).where(NodeUserUsage.created_at < cutoff).limit(DELETE_CHUNK)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            if not ids:
-                break
+    while deleted < MAX_PER_RUN:
+        removed = await run_in_retried_transaction(partial(_delete_expired_chunk, cutoff))
+        deleted += removed
 
-            await db.execute(delete(NodeUserUsage).where(NodeUserUsage.id.in_(ids)))
-            await db.commit()
-            deleted += len(ids)
-
-            if len(ids) < DELETE_CHUNK:
-                break
+        if removed < DELETE_CHUNK:
+            break
 
     if deleted:
         logger.info(
