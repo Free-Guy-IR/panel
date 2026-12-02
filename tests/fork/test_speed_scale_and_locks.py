@@ -171,7 +171,7 @@ async def test_a_level_edit_reads_assignments_and_scopes_after_the_counter_lock_
         edited = await speed_crud.get_level(viewer, level.id, for_update=True)
         edited.down_mbps = 20
         await viewer.flush()
-        entries = await speed_crud.restamp_level(viewer, edited)
+        entries, _fanned_out = await speed_crud.restamp_level(viewer, edited)
         await viewer.commit()
 
     sent = {int(entry.email): (entry.down_bps, entry.nodes, entry.inbound_tags) for entry in entries}
