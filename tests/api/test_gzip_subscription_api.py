@@ -1,4 +1,5 @@
 import gzip
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,8 +17,19 @@ from tests.api.helpers import (
 )
 
 
+def _first(choices):
+    return choices[0]
+
+
 @pytest.fixture
-def subscriber(access_token):
+def pinned_render(monkeypatch):
+    for module in ("xray", "singbox", "clash", "links"):
+        monkeypatch.setattr(f"app.subscription.{module}.choice", _first)
+    monkeypatch.setattr("app.subscription.share.random", SimpleNamespace(choice=_first, shuffle=lambda items: None))
+
+
+@pytest.fixture
+def subscriber(access_token, pinned_render):
     clear_sub_config_cache()
     core = create_core(access_token)
     group = create_group(access_token, name=unique_name("gzip_group"))
@@ -60,6 +72,17 @@ def test_real_subscription_routes_decode_to_the_identity_body(subscriber, suffix
         assert gzipped.headers["content-encoding"] == "gzip"
         assert "Accept-Encoding" in gzipped.headers["vary"]
     assert gzipped.headers.get("subscription-userinfo") == identity.headers.get("subscription-userinfo")
+
+
+@pytest.mark.parametrize("suffix", ["/links", "/links_base64", "/xray", "/clash", "/sing_box"])
+def test_real_subscription_routes_render_the_same_body_after_the_cache_is_dropped(subscriber, suffix):
+    path = f"{subscriber['subscription_url']}{suffix}"
+    first, first_body = _raw(path, "identity")
+    clear_sub_config_cache()
+    second, second_body = _raw(path, "identity")
+
+    assert first.status_code == second.status_code == 200
+    assert first_body == second_body
 
 
 def test_real_subscription_page_keeps_security_headers_when_gzipped(subscriber):
