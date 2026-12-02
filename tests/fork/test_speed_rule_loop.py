@@ -187,8 +187,10 @@ async def test_stopping_the_loop_lets_a_refresh_transaction_finish_before_it_can
     monkeypatch.setattr(speed_crud, "next_commit_revision", slow)
     _leadership(monkeypatch, needed=False, leading=[False])
     _start()
-    await asyncio.wait_for(entered.wait(), 5)
-    await speed_reconcile.stop_speed_reconcile()
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+    finally:
+        await speed_reconcile.stop_speed_reconcile()
 
     assert steps == ["finished"]
     assert await rule_member_ids(rule_id) == set(joined)
