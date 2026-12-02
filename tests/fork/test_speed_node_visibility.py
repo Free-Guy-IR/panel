@@ -2,7 +2,7 @@ import asyncio
 
 import pytest
 from fastapi import status
-from PasarGuardNodeBridge import Health
+from PasarGuardNodeBridge import Health, NodeAPIError
 
 from app.db.models import Node
 from app.fork.crud import speed as speed_crud
@@ -13,6 +13,7 @@ from tests.api import GetTestDB, client, engine as test_engine
 from tests.api.helpers import auth_headers, create_user, delete_user
 from tests.api.scoped_admin import ScopedAdmin
 from tests.fork.speed_helpers import (
+    SpeedNode,
     assign,
     create_level,
     delete_level,
@@ -29,8 +30,35 @@ USERS_AND_NODES = {"users": {"read": {"scope": 2}}, "nodes": {"read": True}}
 STATE_FIELDS = ("state", "reason", "confirmed_at", "uncapped_backends")
 
 
-@pytest.fixture
-def unreachable_node(monkeypatch):
+class NodeThatTimesOut(SpeedNode):
+    def __init__(self, port: int):
+        super().__init__()
+        self.port = port
+
+    async def set_user_speeds(self, request, timeout=None):
+        raise NodeAPIError(-1, f"Request to 127.0.0.1:{self.port} timed out")
+
+
+async def _push_through_a_real_bridge(port: int, node_id: int, entry) -> None:
+    real = _bridge_node(port)
+    await real.set_health(Health.HEALTHY)
+    with pytest.MonkeyPatch.context() as isolated:
+        isolate_node_manager(isolated, node_manager, {node_id: real})
+        try:
+            await speed_push.push_entries([entry])
+        finally:
+            real._close_chan()
+            await real._json_client.close()
+
+
+async def _push_through_a_fake_node(port: int, node_id: int, entry) -> None:
+    with pytest.MonkeyPatch.context() as isolated:
+        isolate_node_manager(isolated, node_manager, {node_id: NodeThatTimesOut(port)})
+        await speed_push.push_entries([entry])
+
+
+@pytest.fixture(params=[_push_through_a_real_bridge, _push_through_a_fake_node], ids=["real-bridge", "fake-node"])
+def unreachable_node(request, monkeypatch):
     use_contract_messages(monkeypatch)
     monkeypatch.setattr(speed_push, "schedule_push", lambda entries: None)
     use_speed_db(monkeypatch, GetTestDB, test_engine)
@@ -39,17 +67,8 @@ def unreachable_node(monkeypatch):
     port = _closed_port()
 
     def deliver(user_id: int, revision: int, down_mbps: int) -> None:
-        async def _through_a_real_bridge():
-            real = _bridge_node(port)
-            await real.set_health(Health.HEALTHY)
-            isolate_node_manager(monkeypatch, node_manager, {node_ids[0]: real})
-            try:
-                await speed_push.push_entries([speed_crud.cap_entry(user_id, revision, down_mbps, None)])
-            finally:
-                real._close_chan()
-                await real._json_client.close()
-
-        asyncio.run(_through_a_real_bridge())
+        entry = speed_crud.cap_entry(user_id, revision, down_mbps, None)
+        asyncio.run(request.param(port, node_ids[0], entry))
 
     yield node_ids, port, deliver
     asyncio.run(drop_rows(Node, node_ids))
