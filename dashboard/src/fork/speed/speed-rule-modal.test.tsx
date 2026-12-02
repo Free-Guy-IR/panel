@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { I18nextProvider } from 'react-i18next'
 import { getGetGroupsSimpleQueryKey } from '@/service/api'
-import { ruleErrorMessage } from './speed-messages'
+import { ruleErrorMessage, ruleFormErrorMessages } from './speed-messages'
 import { DAY_ORDER, EMPTY_RULE_DRAFT, submitRuleDraft, type RuleDraft } from './speed-rule'
 import { RuleFormFields, type RuleFormFieldsProps } from './speed-rule-modal'
 import { CONTRACT_PAYLOAD, jsonResponse, makeI18n, makeRule, mockFetch, pathOf, type TestLanguage } from './speed-rule-test-kit'
@@ -88,6 +88,15 @@ describe('rule editor fields', () => {
     expect(html).toContain('Another rule already has this name.')
     expect(html).toContain('One of the chosen groups no longer exists.')
     expect(html).toContain('At most 64 group rules can exist.')
+  })
+
+  it('leaves scope and schedule problems to their own editors, which already show them', async () => {
+    const en = (await makeI18n('en')).t
+    expect(ruleFormErrorMessages(en, { name: 'name_required', groups: 'too_many_groups', scope: 'scope_empty', schedule: 'schedule_no_days', form: 'too_many_rules' }, 64)).toEqual({
+      name: 'Enter a name for the rule.',
+      groups: 'A rule can name at most 100 groups.',
+      form: 'At most 64 group rules can exist.',
+    })
   })
 
   it('shows the editor in Persian', async () => {

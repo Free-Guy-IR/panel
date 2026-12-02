@@ -305,7 +305,7 @@ export default function SpeedRuleModal({ open, onOpenChange, editingRule, rules,
           </DialogTitle>
           <DialogDescription className="sr-only">{t('settings.speedLevels.rules.form.description')}</DialogDescription>
         </DialogHeader>
-        <RuleEditor editingRule={editingRule} rules={rules} maxRules={maxRules} nodeNames={nodeNames} onDone={() => onOpenChange(false)} />
+        <RuleEditor key={editingRule?.id ?? 'new'} editingRule={editingRule} rules={rules} maxRules={maxRules} nodeNames={nodeNames} onDone={() => onOpenChange(false)} />
       </DialogContent>
     </Dialog>
   )

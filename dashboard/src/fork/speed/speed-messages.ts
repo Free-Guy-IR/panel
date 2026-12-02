@@ -208,10 +208,12 @@ export function ruleFormErrorMessage(t: TFunction, error: RuleFormError, maxRule
   }
 }
 
+const SHOWN_BY_EDITORS: ReadonlySet<RuleField> = new Set(['scope', 'schedule'])
+
 export function ruleFormErrorMessages(t: TFunction, errors: RuleFormErrors, maxRules: number = MAX_SPEED_RULES): Partial<Record<RuleField, string>> {
   const messages: Partial<Record<RuleField, string>> = {}
   for (const [field, error] of Object.entries(errors) as [RuleField, RuleFormError | undefined][]) {
-    if (error) messages[field] = ruleFormErrorMessage(t, error, maxRules)
+    if (error && !SHOWN_BY_EDITORS.has(field)) messages[field] = ruleFormErrorMessage(t, error, maxRules)
   }
   return messages
 }
