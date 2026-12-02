@@ -28,7 +28,7 @@ from app.fork.speed_schemas import (
 )
 from app.models.admin import AdminDetails
 from app.operation import OperatorType
-from app.operation.permissions import PermissionDenied, enforce_permission
+from app.operation.permissions import PermissionDenied, enforce_permission, get_allowed_group_ids
 from app.operation.user import UserOperation
 from app.routers.authentication import get_current, require_permission
 from app.utils import responses
@@ -164,7 +164,9 @@ def _effective(cap: speed_crud.EffectiveCap | None) -> EffectiveCapResponse | No
     return EffectiveCapResponse(down_mbps=cap.down_mbps, up_mbps=cap.up_mbps, inbound_tags=list(cap.inbound_tags))
 
 
-def _node_row(node: speed_crud.NodeCapView, names: bool, states: bool) -> NodeCapStateResponse:
+def _node_row(
+    node: speed_crud.NodeCapView, names: bool, states: bool, hidden: frozenset[int] = frozenset()
+) -> NodeCapStateResponse:
     return NodeCapStateResponse(
         node_id=node.node_id,
         node_name=node.node_name if names else None,
@@ -173,7 +175,7 @@ def _node_row(node: speed_crud.NodeCapView, names: bool, states: bool) -> NodeCa
         confirmed_at=node.confirmed_at if states else None,
         uncapped_backends=node.uncapped_backends if states else None,
         effective=_effective(node.effective) if states else None,
-        from_rules=list(node.from_rules) if states else None,
+        from_rules=[rule_id for rule_id in node.from_rules if rule_id not in hidden] if states else None,
         warnings=list(node.warnings) if states else None,
     )
 
@@ -189,8 +191,18 @@ def _user_rule(rule: speed_crud.UserRuleView) -> UserSpeedRuleResponse:
     )
 
 
+async def _rules_hidden_from(db: AsyncSession, admin: AdminDetails, rule_ids: list[int]) -> frozenset[int]:
+    allowed = get_allowed_group_ids(admin)
+    if allowed is None or not rule_ids:
+        return frozenset()
+    from app.fork.routers.speed_rules import _visible_rule_ids
+
+    return frozenset(set(rule_ids) - await _visible_rule_ids(db, allowed, rule_ids))
+
+
 async def _user_speed(db: AsyncSession, username: str, user_id: int, admin: AdminDetails) -> UserSpeedResponse:
     view = await speed_crud.user_cap_view(db, user_id, await _core_reach())
+    hidden = await _rules_hidden_from(db, admin, [rule.id for rule in view.rules])
     level = view.level
     states = _may(admin, "nodes", "read")
     names = states or _may(admin, "nodes", "read_simple")
@@ -202,8 +214,8 @@ async def _user_speed(db: AsyncSession, username: str, user_id: int, admin: Admi
         cap_revision=view.cap_revision,
         scope=_scope_response(view.scope),
         source=view.source,
-        rules=[_user_rule(rule) for rule in view.rules],
-        per_node=[_node_row(node, names, states) for node in view.per_node],
+        rules=[_user_rule(rule) for rule in view.rules if rule.id not in hidden],
+        per_node=[_node_row(node, names, states, hidden) for node in view.per_node],
     )
 
 

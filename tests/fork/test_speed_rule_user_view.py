@@ -192,3 +192,23 @@ def test_two_rules_that_share_a_member_and_a_server_with_different_caps_warn_of_
     assert _overlaps(rules[twin["id"]]) == {wide["id"]: [node]}
     assert _overlaps(rules[wide["id"]]) == {near["id"]: [node], twin["id"]: [node]}
     assert _overlaps(rules[distant["id"]]) == {}
+
+
+def test_a_group_restricted_admin_sees_only_the_rules_it_may_manage_in_a_user_view(access_token, world):
+    node = world.node()
+    own_group, other_group = world.group(), world.group()
+    member = world.user(own_group, other_group)
+    own = world.rule(world.level(down_mbps=40)["id"], [own_group], scope={"node_ids": [node]})
+    other = world.rule(world.level(down_mbps=15)["id"], [other_group], scope={"node_ids": [node]})
+    admin = LimitedAdmin(access_token, USERS_AND_NODES, allowed_group_ids=[own_group])
+    try:
+        view = _view(admin.token, member["username"])
+    finally:
+        admin.close()
+
+    assert [entry["id"] for entry in view["rules"]] == [own["id"]]
+    row = _rows(view, [node])[node]
+    assert row["from_rules"] == [own["id"]]
+    assert row["effective"]["down_mbps"] == 15
+    full = _view(access_token, member["username"])
+    assert sorted(entry["id"] for entry in full["rules"]) == sorted([own["id"], other["id"]])
