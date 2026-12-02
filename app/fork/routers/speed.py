@@ -41,6 +41,9 @@ NAME_TAKEN = "A speed level with this name already exists"
 LEVEL_REMOVED = "The speed level was removed while it was being assigned"
 NODE_NOT_FOUND = "Node not found"
 UNKNOWN_INBOUND_TAG = "Unknown inbound tag"
+NODE_PICKER_SCOPES = (("nodes", "read_simple"), ("nodes", "read"))
+NODE_SCOPE_DENIED = "Permission denied: limiting a speed level to chosen nodes needs nodes.read_simple or nodes.read"
+TAG_SCOPE_DENIED = "Permission denied: limiting a speed level to chosen entry points needs hosts.read"
 
 
 async def may_list_levels(admin: AdminDetails = Depends(get_current)) -> AdminDetails:
@@ -105,9 +108,13 @@ def _scope_response(scope: speed_crud.Scope | None) -> SpeedScopeResponse | None
     )
 
 
-async def _requested_scope(db: AsyncSession, scope: SpeedScopePayload | None) -> speed_crud.Scope:
+async def _requested_scope(db: AsyncSession, scope: SpeedScopePayload | None, admin: AdminDetails) -> speed_crud.Scope:
     if scope is None:
         return speed_crud.EVERYWHERE
+    if scope.node_ids is not None and not any(_may(admin, *picker) for picker in NODE_PICKER_SCOPES):
+        await _refuse(db, status.HTTP_403_FORBIDDEN, NODE_SCOPE_DENIED)
+    if scope.inbound_tags is not None and not _may(admin, "hosts", "read"):
+        await _refuse(db, status.HTTP_403_FORBIDDEN, TAG_SCOPE_DENIED)
     nodes = None
     if scope.node_ids is not None:
         nodes = frozenset(scope.node_ids)
@@ -263,7 +270,7 @@ async def assign_speed_level(
         scope_action="update",
     )
     user_id, name = db_user.id, db_user.username
-    scope = await _requested_scope(db, payload.scope) if payload.level_id is not None else speed_crud.EVERYWHERE
+    scope = await _requested_scope(db, payload.scope, admin) if payload.level_id is not None else speed_crud.EVERYWHERE
     await begin_immediate_if_sqlite(db)
     await lock_user_rows(db, [user_id])
     level = None
