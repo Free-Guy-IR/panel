@@ -341,22 +341,23 @@ async def test_absorb_moves_exactly_the_matching_assignments_in_one_step_and_the
     world.fleet.install(nodes)
     level, other_level = await world.level(20, 4), await world.level(35)
     exact = await world.users(3, group)
-    wider, slower, plain = await world.users(3, group)
+    wider, slower, retagged, plain = await world.users(4, group)
     for user_id in exact:
         await _personal(user_id, level, nodes=[near], tags=[CANADA])
     await _personal(wider, level, nodes=[near, far], tags=[CANADA])
     await _personal(slower, other_level, nodes=[near], tags=[CANADA])
+    await _personal(retagged, level, nodes=[near], tags=["vless-reality"])
     rule_id = await world.rule(rule_draft(level.id, [group], nodes=[near], tags=[CANADA]), NOW)
     plain_revision = (await group_cap_revisions([plain]))[plain]
     await speed_push.run_speed_reconcile()
     before = {node_id: node.model.scoped() for node_id, node in nodes.items()}
-    differing = await _personal_rows([wider, slower])
+    differing = await _personal_rows([wider, slower, retagged])
     counter = await read_counter()
 
     preview = await absorb_into_rule(rule_id, dry_run=True, now=NOW)
 
     assert preview == AbsorbOutcome(
-        matching=3, differing=2, rule_active_now=True, uncapped_until_window_opens=False, moved=0
+        matching=3, differing=3, rule_active_now=True, uncapped_until_window_opens=False, moved=0
     )
     assert await read_counter() == counter
 
@@ -367,7 +368,7 @@ async def test_absorb_moves_exactly_the_matching_assignments_in_one_step_and_the
     assert revision == counter + 1
     assert await _personal_rows(exact) == {}
     assert await _personal_nodes(exact) == set()
-    assert await _personal_rows([wider, slower]) == differing
+    assert await _personal_rows([wider, slower, retagged]) == differing
     assert await group_cap_revisions([*exact, plain]) == {
         **{user_id: revision for user_id in exact},
         plain: plain_revision,
