@@ -416,7 +416,7 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
     await _record(node_id, _answered(node_id, entries, response, snapshot_revision=snapshot_revision))
     try:
         async with _state.database, GetDB() as db:
-            await speed_crud.forget_covered_removals(db, node_id, snapshot_revision, listed)
+            await speed_crud.forget_covered_removals(db, node_id, snapshot_revision, listed, utcnow())
             await db.commit()
     except Exception as exc:
         logger.warning(

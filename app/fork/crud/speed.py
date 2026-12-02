@@ -758,7 +758,7 @@ def _group_users():
 
 
 async def forget_covered_removals(
-    db: AsyncSession, node_id: int, snapshot_revision: int, listed: Iterable[int]
+    db: AsyncSession, node_id: int, snapshot_revision: int, listed: Iterable[int], now: dt | None = None
 ) -> None:
     await db.execute(
         delete(PerNodeCapStatus).where(
@@ -767,13 +767,18 @@ async def forget_covered_removals(
             _stateless(),
         )
     )
-    await _confirm_unlisted(db, node_id, snapshot_revision, set(listed))
+    await _confirm_unlisted(db, node_id, snapshot_revision, set(listed), dt.now(UTC) if now is None else now)
 
 
-async def _confirm_unlisted(db: AsyncSession, node_id: int, snapshot_revision: int, listed: set[int]) -> None:
+async def _confirm_unlisted(db: AsyncSession, node_id: int, snapshot_revision: int, listed: set[int], now: dt) -> None:
     rows = (
         await db.execute(
-            select(PerNodeCapStatus.user_id, PerNodeCapStatus.state, PerNodeCapStatus.confirmed_revision)
+            select(
+                PerNodeCapStatus.user_id,
+                PerNodeCapStatus.state,
+                PerNodeCapStatus.confirmed_revision,
+                PerNodeCapStatus.confirmed_at,
+            )
             .where(PerNodeCapStatus.node_id == node_id, not_(_stateless()))
             .order_by(PerNodeCapStatus.user_id)
         )
@@ -781,15 +786,14 @@ async def _confirm_unlisted(db: AsyncSession, node_id: int, snapshot_revision: i
     unlisted = [row for row in rows if row[0] not in listed]
     if not unlisted:
         return
-    wire = await cap_revisions(db, [user_id for user_id, _, _ in unlisted])
+    wire = await cap_revisions(db, [user_id for user_id, _, _, _ in unlisted])
     stale = [
         user_id
-        for user_id, state, confirmed in unlisted
+        for user_id, state, confirmed, confirmed_at in unlisted
         if user_id in wire
         and wire[user_id] <= snapshot_revision
-        and (state != CapState.applied or (confirmed or 0) < wire[user_id])
+        and (state != CapState.applied or (confirmed or 0) < wire[user_id] or not _fresh(confirmed_at, now))
     ]
-    now = dt.now(UTC)
     highest = func.max if db.get_bind().dialect.name == "sqlite" else func.greatest
     for chunk in chunked(stale):
         await db.execute(
@@ -831,6 +835,10 @@ def _as_utc(moment: dt) -> dt:
     return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
 
 
+def _fresh(confirmed_at: dt | None, now: dt) -> bool:
+    return confirmed_at is not None and abs(now - _as_utc(confirmed_at)) < CONFIRMATION_REFRESH
+
+
 def _settled(row: PerNodeCapStatus, outcome: Outcome, wanted: int, now: dt) -> bool:
     return (
         row.state == CapState.applied
@@ -839,8 +847,7 @@ def _settled(row: PerNodeCapStatus, outcome: Outcome, wanted: int, now: dt) -> b
         and row.reason is None
         and not row.attempts
         and row.next_attempt_at is None
-        and row.confirmed_at is not None
-        and abs(now - _as_utc(row.confirmed_at)) < CONFIRMATION_REFRESH
+        and _fresh(row.confirmed_at, now)
     )
 
 

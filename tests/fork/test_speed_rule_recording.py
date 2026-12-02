@@ -153,6 +153,38 @@ async def test_a_confirmation_older_than_an_hour_is_written_again_once(seeds):
     assert await confirmations(node_id, users) == refreshed
 
 
+async def test_an_unlisted_confirmation_older_than_an_hour_is_written_again_once(seeds):
+    users = await seeds.users(3)
+    (node_id,) = await seeds.nodes(1)
+    rule_id = await seeds.rule(await seeds.level(20))
+    await seed_members(rule_id, users)
+    seeds.fleet.install({node_id: SpeedNode()})
+    await speed_push.run_speed_reconcile()
+    await set_rule_flags(rule_id, active=False)
+    await raise_marker(await restamp_group_caps(users))
+    await speed_push.run_speed_reconcile()
+    first = await confirmations(node_id, users)
+    assert {state for state, _, _ in first.values()} == {"applied"}
+
+    seeds.fleet.advance(PERIOD)
+    with counted_status_updates() as steady:
+        await speed_push.run_speed_reconcile()
+    seeds.fleet.advance(HOUR_AND_A_SECOND)
+    with counted_status_updates() as stale:
+        await speed_push.run_speed_reconcile()
+    refreshed = await confirmations(node_id, users)
+    seeds.fleet.advance(PERIOD)
+    with counted_status_updates() as fresh:
+        await speed_push.run_speed_reconcile()
+
+    assert (steady.rows, stale.rows, fresh.rows) == (0, 1, 0)
+    for user_id in users:
+        assert refreshed[user_id][:2] == first[user_id][:2]
+        moved = as_utc(refreshed[user_id][2]) - as_utc(first[user_id][2])
+        assert moved.total_seconds() >= HOUR_AND_A_SECOND
+    assert await confirmations(node_id, users) == refreshed
+
+
 async def displayed(user_id: int, node_positions: dict[int, int], rule_positions: dict[int, int]):
     seen = await view(user_id)
     return (
@@ -226,7 +258,7 @@ async def observed_scenario(seeds) -> list:
 
 async def test_every_displayed_state_is_identical_with_and_without_the_write_skip(seeds, monkeypatch):
     with monkeypatch.context() as always_write:
-        always_write.setattr(speed_crud, "_settled", lambda *args: False)
+        always_write.setattr(speed_crud, "_fresh", lambda *args: False)
         written = await observed_scenario(seeds)
     await seeds.forget_rules()
 
