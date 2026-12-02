@@ -3,7 +3,6 @@ import { cn } from '@/lib/utils'
 import type { CoreKitValidationIssue } from '@pasarguard/core-kit'
 import type { Issue, Profile } from '@pasarguard/xray-config-kit'
 import type { WireGuardValidationIssue } from '@pasarguard/wireguard-config-kit'
-import type { SingBoxValidationIssue } from '@pasarguard/singbox-config-kit'
 import type { OpenVPNValidationIssue } from '@pasarguard/openvpn-config-kit'
 import type { L2TPValidationIssue } from '@pasarguard/l2tp-config-kit'
 import { useTranslation } from 'react-i18next'
@@ -13,7 +12,6 @@ export type ValidationListItem =
   | { source: 'core-kit'; issue: CoreKitValidationIssue }
   | { source: 'xray'; issue: Issue }
   | { source: 'wireguard'; issue: WireGuardValidationIssue }
-  | { source: 'singbox'; issue: SingBoxValidationIssue }
   | { source: 'openvpn'; issue: OpenVPNValidationIssue }
   | { source: 'l2tp'; issue: L2TPValidationIssue }
 
@@ -119,11 +117,6 @@ export function ValidationSummary({ items, className }: ValidationSummaryProps) 
                 </>
               )}
               {row.source === 'wireguard' && (
-                <>
-                  {row.issue.path}: {row.issue.message}
-                </>
-              )}
-              {row.source === 'singbox' && (
                 <>
                   {row.issue.path}: {row.issue.message}
                 </>

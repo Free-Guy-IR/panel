@@ -7,7 +7,6 @@ import { useCoreEditorStore } from '@/features/core-editor/state/core-editor-sto
 import { useCoreDraftMonacoSync } from '@/features/core-editor/state/use-core-draft-sync'
 import { profileToPersistedConfig } from '@/features/core-editor/kit/xray-adapter'
 import { draftToPersistedConfig } from '@/features/core-editor/kit/wireguard-adapter'
-import { draftToPersistedConfig as sbDraftToPersistedConfig } from '@/features/core-editor/kit/singbox-adapter'
 import { draftToPersistedConfig as ovDraftToPersistedConfig } from '@/features/core-editor/kit/openvpn-adapter'
 import { draftToPersistedConfig as l2tpDraftToPersistedConfig } from '@/features/core-editor/kit/l2tp-adapter'
 import useDirDetection from '@/hooks/use-dir-detection'
@@ -78,8 +77,6 @@ export function XrayAdvancedSection() {
   const xrayBaseline = useCoreEditorStore(s => s.xrayBaseline)
   const wgDraft = useCoreEditorStore(s => s.wgDraft)
   const wgBaseline = useCoreEditorStore(s => s.wgBaseline)
-  const sbDraft = useCoreEditorStore(s => s.sbDraft)
-  const sbBaseline = useCoreEditorStore(s => s.sbBaseline)
   const ovDraft = useCoreEditorStore(s => s.ovDraft)
   const ovBaseline = useCoreEditorStore(s => s.ovBaseline)
   const l2tpDraft = useCoreEditorStore(s => s.l2tpDraft)
@@ -90,7 +87,6 @@ export function XrayAdvancedSection() {
   const [jsonValidation, setJsonValidation] = useState<JsonValidationState>({ isValid: true })
   useCoreDraftMonacoSync()
 
-  // Filtered tabs only make sense for the xray config. WireGuard/sing-box/OpenVPN have no inbounds/outbounds/routing.
   const filterTabsAvailable = kind === 'xray'
   const effectiveTab: AdvancedTab = filterTabsAvailable ? activeTab : 'all'
 
@@ -176,7 +172,6 @@ export function XrayAdvancedSection() {
     try {
       let full: unknown
       if (kind === 'wg' && wgBaseline) full = draftToPersistedConfig(wgBaseline)
-      else if (kind === 'singbox' && sbBaseline) full = sbDraftToPersistedConfig(sbBaseline)
       else if (kind === 'openvpn' && ovBaseline) full = ovDraftToPersistedConfig(ovBaseline)
       else if (kind === 'l2tp' && l2tpBaseline) full = l2tpDraftToPersistedConfig(l2tpBaseline)
       else if (kind === 'xray' && xrayBaseline) full = profileToPersistedConfig(xrayBaseline)
@@ -186,13 +181,12 @@ export function XrayAdvancedSection() {
     } catch {
       return {} as JsonValue
     }
-  }, [kind, wgBaseline, sbBaseline, ovBaseline, l2tpBaseline, xrayBaseline, effectiveTab])
+  }, [kind, wgBaseline, ovBaseline, l2tpBaseline, xrayBaseline, effectiveTab])
 
   const afterJson = useMemo<JsonValue>(() => {
     try {
       let full: unknown
       if (kind === 'wg' && wgDraft) full = draftToPersistedConfig(wgDraft)
-      else if (kind === 'singbox' && sbDraft) full = sbDraftToPersistedConfig(sbDraft)
       else if (kind === 'openvpn' && ovDraft) full = ovDraftToPersistedConfig(ovDraft)
       else if (kind === 'l2tp' && l2tpDraft) full = l2tpDraftToPersistedConfig(l2tpDraft)
       else if (kind === 'xray' && xrayProfile) full = profileToPersistedConfig(xrayProfile)
@@ -202,7 +196,7 @@ export function XrayAdvancedSection() {
     } catch {
       return {} as JsonValue
     }
-  }, [kind, wgDraft, sbDraft, ovDraft, l2tpDraft, xrayProfile, effectiveTab])
+  }, [kind, wgDraft, ovDraft, l2tpDraft, xrayProfile, effectiveTab])
 
   const editorValue = effectiveTab === 'all' ? monacoJson : tabDraft
   const editorOnChange = effectiveTab === 'all' ? handleAllJsonChange : handleTabJsonChange

@@ -1,14 +1,11 @@
-import { draftToPersistedConfig as sbDraftToPersistedConfig } from '@/features/core-editor/kit/singbox-adapter'
 import { draftToPersistedConfig as ovDraftToPersistedConfig } from '@/features/core-editor/kit/openvpn-adapter'
 import { draftToPersistedConfig as l2tpDraftToPersistedConfig } from '@/features/core-editor/kit/l2tp-adapter'
 import { isForkCoreKind } from './core-editor-types'
 
 type ChangeStateView = {
   kind: string
-  sbDraft: unknown
   ovDraft: unknown
   l2tpDraft: unknown
-  sbBaseline: unknown
   ovBaseline: unknown
   l2tpBaseline: unknown
 }
@@ -32,10 +29,6 @@ function safeConfigString(label: string, factory: () => unknown): string {
 
 export function forkCurrentConfigString(s: ChangeStateView): string | null {
   if (!isForkCoreKind(s.kind)) return null
-  if (s.kind === 'singbox' && s.sbDraft) {
-    const draft = s.sbDraft
-    return safeConfigString('sb_current_config', () => sbDraftToPersistedConfig(draft as never))
-  }
   if (s.kind === 'openvpn' && s.ovDraft) {
     const draft = s.ovDraft
     return safeConfigString('ov_current_config', () => ovDraftToPersistedConfig(draft as never))
@@ -49,10 +42,6 @@ export function forkCurrentConfigString(s: ChangeStateView): string | null {
 
 export function forkBaselineConfigString(s: ChangeStateView): string | null {
   if (!isForkCoreKind(s.kind)) return null
-  if (s.kind === 'singbox' && s.sbBaseline) {
-    const draft = s.sbBaseline
-    return safeConfigString('sb_baseline_config', () => sbDraftToPersistedConfig(draft as never))
-  }
   if (s.kind === 'openvpn' && s.ovBaseline) {
     const draft = s.ovBaseline
     return safeConfigString('ov_baseline_config', () => ovDraftToPersistedConfig(draft as never))

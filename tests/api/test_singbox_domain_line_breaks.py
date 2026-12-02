@@ -1,6 +1,5 @@
 import asyncio
 import json
-import random
 
 import pytest
 from fastapi import status
@@ -168,43 +167,6 @@ TEMPLATE_BASE = {
 }
 
 
-def _singbox_core_config(sections: dict) -> dict:
-    return {
-        "log": {"level": "error"},
-        "inbounds": [
-            {
-                "type": "hysteria2",
-                "tag": unique_name("lb_hy2"),
-                "listen": "127.0.0.1",
-                "listen_port": random.randint(20000, 60000),
-                "users": [],
-                "tls": {
-                    "enabled": True,
-                    "alpn": ["h3"],
-                    "certificate_path": "/etc/ssl/certs/hy2.crt",
-                    "key_path": "/etc/ssl/private/hy2.key",
-                },
-            }
-        ],
-        "outbounds": [{"type": "direct", "tag": "direct"}],
-        **sections,
-    }
-
-
-def _post_core(access_token: str, name: str, sections: dict):
-    return client.post(
-        "/api/core",
-        headers=auth_headers(access_token),
-        json={
-            "name": name,
-            "config": _singbox_core_config(sections),
-            "type": "singbox",
-            "exclude_inbound_tags": [],
-            "fallbacks_inbound_tags": [],
-        },
-    )
-
-
 def _post_template(access_token: str, content: str, is_default: bool = False):
     return client.post(
         "/api/client_template",
@@ -216,12 +178,6 @@ def _post_template(access_token: str, content: str, is_default: bool = False):
             "is_default": is_default,
         },
     )
-
-
-def _core_names(access_token: str) -> set[str]:
-    response = client.get("/api/cores", headers=auth_headers(access_token), params={"limit": 1000})
-    assert response.status_code == status.HTTP_200_OK, response.text
-    return {core["name"] for core in response.json()["cores"]}
 
 
 def _default_singbox_template(access_token: str) -> dict:
@@ -256,45 +212,6 @@ def _domain_values_with_line_breaks(rules, path: str) -> list[str]:
             found += [f"{path}[{index}].{field}" for value in values if "\n" in value or "\r" in value]
         found += _domain_values_with_line_breaks(rule.get("rules") if rule.get("type") == "logical" else [], path)
     return found
-
-
-@pytest.mark.parametrize(("sections", "path"), LINE_BREAKS)
-def test_a_singbox_core_with_a_line_break_in_a_domain_value_is_refused(access_token, sections, path):
-    name = unique_name("lb_core")
-    response = _post_core(access_token, name, sections)
-    try:
-        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.text
-        assert path in response.json()["detail"]
-        assert name not in _core_names(access_token)
-    finally:
-        if response.status_code == status.HTTP_201_CREATED:
-            delete_core(access_token, response.json()["id"])
-
-
-def test_a_singbox_core_cannot_be_modified_to_carry_a_line_break(access_token):
-    created = _post_core(access_token, unique_name("lb_core"), CLEAN)
-    assert created.status_code == status.HTTP_201_CREATED, created.text
-    core = created.json()
-    sections, path = LINE_BREAKS[0].values
-    try:
-        response = client.put(
-            f"/api/core/{core['id']}",
-            headers=auth_headers(access_token),
-            params={"restart_nodes": False},
-            json={
-                "name": core["name"],
-                "type": "singbox",
-                "config": {**core["config"], **sections},
-                "exclude_inbound_tags": [],
-                "fallbacks_inbound_tags": [],
-            },
-        )
-        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.text
-        assert path in response.json()["detail"]
-        stored = client.get(f"/api/core/{core['id']}", headers=auth_headers(access_token)).json()
-        assert stored["config"]["route"] == core["config"]["route"]
-    finally:
-        delete_core(access_token, core["id"])
 
 
 @pytest.mark.parametrize(("sections", "path"), LINE_BREAKS)
@@ -378,13 +295,9 @@ def test_a_line_break_template_stored_before_the_check_is_served_as_stored(acces
 
 @pytest.mark.parametrize("sections", [CLEAN, UNMATCHED_FIELDS], ids=["clean", "keyword-and-regex"])
 def test_rules_sing_box_loads_still_save(access_token, sections):
-    core = _post_core(access_token, unique_name("lb_core"), sections)
     template = _post_template(access_token, json.dumps(TEMPLATE_BASE | sections))
     try:
-        assert core.status_code == status.HTTP_201_CREATED, core.text
         assert template.status_code == status.HTTP_201_CREATED, template.text
     finally:
-        if core.status_code == status.HTTP_201_CREATED:
-            delete_core(access_token, core.json()["id"])
         if template.status_code == status.HTTP_201_CREATED:
             client.delete(f"/api/client_template/{template.json()['id']}", headers=auth_headers(access_token))

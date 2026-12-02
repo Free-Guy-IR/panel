@@ -59,20 +59,20 @@ async def test_the_primary_backend_is_never_treated_as_surplus():
 
 @pytest.mark.asyncio
 async def test_a_backend_no_longer_assigned_is_removed():
-    pg = FakeNode([service.BackendType.XRAY, service.BackendType.SING_BOX])
+    pg = FakeNode([service.BackendType.XRAY, service.BackendType.WIREGUARD])
 
     message = await NodeOperation._remove_surplus_backends(pg, node(), [], CoreType.xray)
 
     assert message == ""
-    assert pg.removed == [service.BackendType.SING_BOX]
+    assert pg.removed == [service.BackendType.WIREGUARD]
     assert pg.running == [service.BackendType.XRAY]
 
 
 @pytest.mark.asyncio
 async def test_a_backend_still_assigned_is_kept():
-    pg = FakeNode([service.BackendType.XRAY, service.BackendType.SING_BOX])
+    pg = FakeNode([service.BackendType.XRAY, service.BackendType.WIREGUARD])
 
-    await NodeOperation._remove_surplus_backends(pg, node(), [(2, core(CoreType.singbox), [])], CoreType.xray)
+    await NodeOperation._remove_surplus_backends(pg, node(), [(2, core(CoreType.wg), [])], CoreType.xray)
 
     assert pg.removed == []
 
@@ -80,9 +80,9 @@ async def test_a_backend_still_assigned_is_kept():
 @pytest.mark.asyncio
 async def test_desired_map_keys_on_backend_type():
     desired = NodeOperation._desired_extra_backends(
-        [(2, core(CoreType.singbox), []), (3, core(CoreType.l2tp), []), (4, None, [])]
+        [(2, core(CoreType.wg), []), (3, core(CoreType.l2tp), []), (4, None, [])]
     )
-    assert set(desired) == {service.BackendType.SING_BOX, service.BackendType.L2TP}
+    assert set(desired) == {service.BackendType.WIREGUARD, service.BackendType.L2TP}
 
 
 @pytest.mark.asyncio
@@ -96,7 +96,7 @@ async def test_a_node_that_cannot_list_backends_removes_nothing():
 
 @pytest.mark.asyncio
 async def test_an_unknown_primary_core_type_blocks_every_removal():
-    pg = FakeNode([service.BackendType.XRAY, service.BackendType.SING_BOX])
+    pg = FakeNode([service.BackendType.XRAY, service.BackendType.WIREGUARD])
 
     message = await NodeOperation._remove_surplus_backends(pg, node(), [], None)
 
@@ -106,7 +106,7 @@ async def test_an_unknown_primary_core_type_blocks_every_removal():
 
 @pytest.mark.asyncio
 async def test_removal_order_is_deterministic():
-    pg = FakeNode([service.BackendType.L2TP, service.BackendType.SING_BOX, service.BackendType.OPEN_VPN])
+    pg = FakeNode([service.BackendType.L2TP, service.BackendType.WIREGUARD, service.BackendType.OPEN_VPN])
 
     await NodeOperation._remove_surplus_backends(pg, node(), [], CoreType.xray)
 

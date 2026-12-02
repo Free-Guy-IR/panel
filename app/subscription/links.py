@@ -55,7 +55,6 @@ class StandardLinks(BaseSubscription):
             "trojan": self._build_trojan,
             "shadowsocks": self._build_shadowsocks,
             "hysteria": self._build_hysteria,
-            "hysteria2": self._build_hysteria2,
             "wireguard": self._build_wireguard,
         }
 
@@ -340,29 +339,6 @@ class StandardLinks(BaseSubscription):
         auth = urlparse.quote(settings["auth"], safe="")
         address = self._bracket_ipv6(address)
         return f"hysteria2://{auth}@{address}:{inbound.port}?{urlparse.urlencode(payload, quote_via=urlparse.quote)}#{urlparse.quote(remark)}"
-
-    def _build_hysteria2(self, remark: str, address: str, inbound: SubscriptionInboundData, settings: dict) -> str:
-        """Build Hysteria2 (sing-box core) link"""
-        payload = {}
-        obfs_password, quic_params = self._get_hysteria_data_from_finalmask(inbound.finalmask)
-        if obfs_password:
-            payload["obfs"] = "salamander"
-            payload["obfs-password"] = obfs_password
-        if hop_ports := quic_params.get("udpHop", {}).get("ports"):
-            payload["mports"] = hop_ports
-            payload["mport"] = hop_ports
-        up_mbps = self._hysteria_mbps(quic_params.get("brutalUp"))
-        if up_mbps:
-            payload["up"] = max(up_mbps * 125000, 65536)
-        down_mbps = self._hysteria_mbps(quic_params.get("brutalDown"))
-        if down_mbps:
-            payload["down"] = max(down_mbps * 125000, 65536)
-        if inbound.tls_config.tls in ("tls", "reality"):
-            self._apply_tls_settings(payload, inbound.tls_config, inbound.fragment_settings)
-        payload = self._normalize_and_remove_none_values(payload)
-        password = urlparse.quote(settings["password"], safe="")
-        address = self._bracket_ipv6(address)
-        return f"hysteria2://{password}@{address}:{inbound.port}?{urlparse.urlencode(payload, quote_via=urlparse.quote)}#{urlparse.quote(remark)}"
 
     def _build_wireguard(self, remark: str, address: str, inbound: SubscriptionInboundData, settings: dict) -> str:
         """Build WireGuard link"""

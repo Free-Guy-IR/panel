@@ -21,6 +21,7 @@ from config import database_settings
 ROOT = Path(__file__).resolve().parents[2]
 VERSIONS = ROOT / "app" / "db" / "migrations" / "versions"
 PREVIOUS_HEAD = "630e70c7172b"
+SINGBOX_GUARD = "1b21856ee0ec"
 SPEED_TABLES = (
     "fork_speed_level",
     "fork_user_speed_assignment",
@@ -97,11 +98,12 @@ def _mentions(item, names: tuple[str, ...]) -> bool:
     return getattr(item, "name", None) in names or getattr(table, "name", None) in names or item in names
 
 
-def test_the_migration_is_the_single_head_right_after_the_previous_one():
+def test_the_migration_is_the_single_head_right_after_the_singbox_guard_on_the_previous_head():
     module = _migration()
     script = ScriptDirectory.from_config(_config("sqlite://"))
 
-    assert module.down_revision == PREVIOUS_HEAD
+    assert module.down_revision == SINGBOX_GUARD
+    assert script.get_revision(SINGBOX_GUARD).down_revision == PREVIOUS_HEAD
     assert script.get_heads() == [module.revision]
 
 

@@ -16,7 +16,7 @@ from app.db.crud.client_template import (
     remove_client_templates,
     set_default_template,
 )
-from app.fork.cores.singbox_guard import singbox_template_line_break_message
+from app.fork.singbox_template_guard import singbox_template_line_break_message
 from app.models.admin import AdminDetails
 from app.models.client_template import (
     BulkClientTemplateSelection,

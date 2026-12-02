@@ -45,11 +45,6 @@ def test_hysteria_link_brackets_ipv6_address():
     assert f"@[{IPV6}]:443" in link
 
 
-def test_hysteria2_link_brackets_ipv6_address():
-    link = _render("hysteria2", {"password": "pw"})
-    assert f"@[{IPV6}]:443" in link
-
-
 def test_ipv4_address_is_not_bracketed():
     links = StandardLinks()
     inbound = _inbound("vless").model_copy(update={"address": "1.2.3.4"})

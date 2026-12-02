@@ -26,7 +26,7 @@ async def db(tmp_path):
 @pytest_asyncio.fixture
 async def cores(db):
     made = []
-    for name, core_type in (("h-xray", "xray"), ("h-singbox", "singbox"), ("h-openvpn", "openvpn")):
+    for name, core_type in (("h-xray", "xray"), ("h-l2tp", "l2tp"), ("h-openvpn", "openvpn")):
         core = CoreConfig(name=name, type=core_type, config={})
         db.add(core)
         made.append(core)

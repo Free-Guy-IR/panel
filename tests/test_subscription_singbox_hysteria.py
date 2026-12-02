@@ -37,11 +37,6 @@ def test_hysteria1_hop_ports_list_entries_normalized():
     assert outbound["server_ports"] == ["20000:20010", "30000"]
 
 
-def test_hysteria2_hop_ports_still_normalized():
-    outbound = _render("hysteria2", {"quicParams": {"udpHop": {"ports": "20000-29999"}}}, {"password": "pw"})
-    assert outbound["server_ports"] == ["20000:29999"]
-
-
 def test_hysteria1_without_hop_ports_has_no_server_ports():
     outbound = _render("hysteria", None, {"auth": "pw"})
     assert "server_ports" not in outbound

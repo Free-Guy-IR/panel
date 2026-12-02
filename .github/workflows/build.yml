@@ -167,7 +167,7 @@ jobs:
             - name: Report resolved config-kit versions
               working-directory: ./dashboard
               run: |
-                  for kit in core-kit l2tp-config-kit mtproto-config-kit openvpn-config-kit singbox-config-kit wireguard-config-kit; do
+                  for kit in core-kit l2tp-config-kit openvpn-config-kit wireguard-config-kit; do
                       f="node_modules/@pasarguard/$kit/package.json"
                       d="$GITHUB_WORKSPACE/../$kit"
                       version="(absent)"

@@ -13,7 +13,6 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import useDirDetection from '@/hooks/use-dir-detection'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { DEFAULT_XRAY_CORE_CONFIG_JSON } from '@/lib/default-xray-core-config'
-import { DEFAULT_SING_BOX_CORE_CONFIG_JSON } from '@/lib/default-singbox-core-config'
 import { DEFAULT_OPENVPN_CORE_CONFIG_JSON } from '@/lib/default-openvpn-core-config'
 import {
   canGenerateShadowsocksPassword,
@@ -305,8 +304,6 @@ export default function CoreConfigModal({ isDialogOpen, onOpenChange, form, edit
         const keyPair = generateWireGuardKeyPair()
         setGeneratedWireGuardKeyPair(keyPair)
         defaultTemplate = createWireGuardCoreConfigJson(keyPair)
-      } else if (nextBackendType === 'singbox') {
-        defaultTemplate = DEFAULT_SING_BOX_CORE_CONFIG_JSON
       } else if (nextBackendType === 'openvpn') {
         defaultTemplate = DEFAULT_OPENVPN_CORE_CONFIG_JSON
       } else {
@@ -984,7 +981,6 @@ export default function CoreConfigModal({ isDialogOpen, onOpenChange, form, edit
                               <SelectContent>
                                 <SelectItem value="xray">Xray</SelectItem>
                                 <SelectItem value="wg">WireGuard</SelectItem>
-                                <SelectItem value="singbox">Sing-box</SelectItem>
                                 <SelectItem value="openvpn">OpenVPN</SelectItem>
                                 <SelectItem value="l2tp">L2TP/IPsec</SelectItem>
                               </SelectContent>

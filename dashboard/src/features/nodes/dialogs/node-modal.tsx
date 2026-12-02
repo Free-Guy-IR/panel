@@ -28,7 +28,7 @@ import type { CoreSimple } from '@/service/api'
 // Editing must show and send that core, not the first one in the admin's order.
 const DEFAULT_CORE_CONFIG_ID = 1
 
-const MULTI_INSTANCE_CORE_TYPES = ['wg', 'singbox', 'openvpn', 'l2tp']
+const MULTI_INSTANCE_CORE_TYPES = ['wg', 'openvpn', 'l2tp']
 
 interface NodeModalProps {
   isDialogOpen: boolean
