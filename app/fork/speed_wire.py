@@ -1,5 +1,5 @@
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 
 from PasarGuardNodeBridge.common import service_pb2
 
@@ -24,6 +24,23 @@ class SpeedEntry:
         if self.nodes is None or node_id in self.nodes:
             return SpeedEntry(self.email, self.down_bps, self.up_bps, self.revision, self.inbound_tags)
         return SpeedEntry(self.email, 0, 0, self.revision)
+
+
+@dataclass(frozen=True)
+class PushPlan:
+    fallback: SpeedEntry
+    per_node: Mapping[int, SpeedEntry] = field(default_factory=dict)
+
+    @property
+    def email(self) -> str:
+        return self.fallback.email
+
+    @property
+    def revision(self) -> int:
+        return self.fallback.revision
+
+    def for_node(self, node_id: int) -> SpeedEntry:
+        return self.per_node.get(node_id, self.fallback).for_node(node_id)
 
 
 def mbps_to_bps(mbps: int | None) -> int:

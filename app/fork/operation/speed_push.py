@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import GetDB
 from app.db.base import begin_immediate_if_sqlite
-from app.fork.crud import speed as speed_crud
+from app.fork.crud import speed as speed_crud, speed_rules as rules_crud
 from app.fork.crud.speed import DeliveryResult, Outcome
 from app.fork.operation.node_connect_generation import connect_generation
 from app.fork.operation.node_extras import _connect_lock
@@ -83,6 +83,7 @@ class LoopBound:
 class DeliveryState:
     def __init__(self) -> None:
         self.reconciled: dict[int, tuple[int, float]] = {}
+        self.snapshot_revision: dict[int, int] = {}
         self.supported: dict[int, tuple[int, bool]] = {}
         self.requested: set[int] = set()
         self.heal_due: dict[int, int] = {}
@@ -134,8 +135,9 @@ class DeliveryState:
         known = self.supported.get(node_id)
         return known is not None and known[0] == connect_generation(node_id) and not known[1]
 
-    def mark_reconciled(self, node_id: int, supported: bool) -> None:
+    def mark_reconciled(self, node_id: int, supported: bool, snapshot_revision: int = 0) -> None:
         self.reconciled[node_id] = (connect_generation(node_id), monotonic())
+        self.snapshot_revision[node_id] = max(self.snapshot_revision.get(node_id, 0), snapshot_revision)
         self.note_support(node_id, supported)
         self.requested.discard(node_id)
         self.snapshot_backoff.pop(node_id, None)
@@ -159,13 +161,15 @@ class DeliveryState:
         last = self.healed_at.get(node_id)
         return last is None or monotonic() - last >= HEAL_SPACING_SECONDS
 
-    def needs_snapshot(self, node_id: int) -> bool:
+    def needs_snapshot(self, node_id: int, fanout: int = 0) -> bool:
         if node_id in self.requested:
             return True
         if self.backing_off(node_id):
             return False
         done = self.reconciled.get(node_id)
         if done is None or done[0] != connect_generation(node_id):
+            return True
+        if self.snapshot_revision.get(node_id, 0) < fanout:
             return True
         return monotonic() - done[1] >= RECONCILE_INTERVAL_SECONDS
 
@@ -180,6 +184,10 @@ def request_speed_reconcile(node_id: int) -> None:
 
 def wake_event() -> asyncio.Event:
     return _state.wake_event()
+
+
+def nudge_reconcile() -> None:
+    _state.nudge()
 
 
 async def send_set_user_speeds(
@@ -388,11 +396,12 @@ async def _send_snapshot(node_id: int, pg_node) -> DeliveryResult:
 
 
 async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: Sequence[SpeedEntry]) -> DeliveryResult:
+    listed = {speed_crud.user_id_of(entry) for entry in entries}
     entries = await _sendable(node_id, entries)
     try:
         response = await send_set_user_speeds(pg_node, entries, replace_all=True, snapshot_revision=snapshot_revision)
     except SpeedCapUnsupported as exc:
-        _state.mark_reconciled(node_id, False)
+        _state.mark_reconciled(node_id, False, snapshot_revision)
         await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, str(exc)))
         return DeliveryResult.unsupported
     except Exception as exc:
@@ -402,11 +411,11 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
     if await _ahead(node_id, response):
         await _record(node_id, _answered(node_id, entries, response, acknowledged=False))
         return DeliveryResult.transient
-    _state.mark_reconciled(node_id, True)
+    _state.mark_reconciled(node_id, True, snapshot_revision)
     await _record(node_id, _answered(node_id, entries, response, snapshot_revision=snapshot_revision))
     try:
         async with _state.database, GetDB() as db:
-            await speed_crud.forget_covered_removals(db, node_id, snapshot_revision)
+            await speed_crud.forget_covered_removals(db, node_id, snapshot_revision, listed)
             await db.commit()
     except Exception as exc:
         logger.warning(
@@ -487,7 +496,7 @@ async def _pending(node_id: int) -> list[SpeedEntry]:
         return await speed_crud.pending_for_node(db, node_id, utcnow(), SCOPED_CHUNK)
 
 
-async def _reconcile_node(node_id: int, pg_node) -> None:
+async def _reconcile_node(node_id: int, pg_node, fanout: int = 0) -> None:
     if _connect_lock(node_id).locked() or not await _healthy(pg_node):
         return
     async with _state.lock(node_id):
@@ -496,7 +505,7 @@ async def _reconcile_node(node_id: int, pg_node) -> None:
             return
         if node_id in _state.heal_due:
             return
-        if _state.needs_snapshot(node_id):
+        if _state.needs_snapshot(node_id, fanout):
             await _send_snapshot(node_id, pg_node)
             return
         if _state.known_unsupported(node_id) or _state.backing_off(node_id):
@@ -509,28 +518,36 @@ async def _reconcile_node(node_id: int, pg_node) -> None:
                 return
 
 
-async def _reconcile_in_slot(node_id: int, pg_node, slots: asyncio.Semaphore) -> None:
+async def _reconcile_in_slot(node_id: int, pg_node, slots: asyncio.Semaphore, fanout: int = 0) -> None:
     async with slots:
         try:
-            await _reconcile_node(node_id, pg_node)
+            await _reconcile_node(node_id, pg_node, fanout)
         except Exception as exc:
             logger.warning(f"speed caps for node {node_id} were not reconciled this round: {describe_error(exc)}")
 
 
-def _start_reconcile(node_id: int, pg_node) -> asyncio.Task:
+def _start_reconcile(node_id: int, pg_node, fanout: int = 0) -> asyncio.Task:
     bound = _state.here()
     task = bound.reconciles.get(node_id)
     if task is None or task.done():
         task = bound.reconciles[node_id] = asyncio.create_task(
-            _reconcile_in_slot(node_id, pg_node, bound.slots), name=f"speed-reconcile-{node_id}"
+            _reconcile_in_slot(node_id, pg_node, bound.slots, fanout), name=f"speed-reconcile-{node_id}"
         )
         task.add_done_callback(lambda done: bound.forget_reconcile(node_id, done))
     return task
 
 
+async def _fanout() -> int:
+    async with _state.database, GetDB() as db:
+        return await rules_crud.read_fanout(db)
+
+
 async def run_speed_reconcile(wait: float | None = None) -> None:
     nodes = list((await node_manager.get_nodes()).items())
-    tasks = [_start_reconcile(node_id, pg_node) for node_id, pg_node in nodes]
+    if not nodes:
+        return
+    fanout = await _fanout()
+    tasks = [_start_reconcile(node_id, pg_node, fanout) for node_id, pg_node in nodes]
     if tasks:
         await asyncio.wait(tasks, timeout=wait)
 

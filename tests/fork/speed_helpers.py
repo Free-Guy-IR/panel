@@ -232,3 +232,165 @@ class SpeedNode:
 class OldBridgeNode:
     async def get_health(self):
         return Health.HEALTHY
+
+
+async def seed_group(name: str | None = None) -> int:
+    from app.db.models import Group
+
+    async with TestSession() as db:
+        group = Group(name=name or unique_name("spdgrp"), inbounds=[])
+        db.add(group)
+        await db.commit()
+        return group.id
+
+
+async def join_group(group_id: int, user_ids) -> None:
+    from app.db.models import users_groups_association
+
+    async with TestSession() as db:
+        await db.execute(
+            users_groups_association.insert(), [{"user_id": user_id, "groups_id": group_id} for user_id in user_ids]
+        )
+        await db.commit()
+
+
+async def leave_group(group_id: int, user_ids) -> None:
+    from app.db.models import users_groups_association
+
+    async with TestSession() as db:
+        await db.execute(
+            users_groups_association.delete().where(
+                users_groups_association.c.groups_id == group_id,
+                users_groups_association.c.user_id.in_(list(user_ids)),
+            )
+        )
+        await db.commit()
+
+
+async def seed_rule(
+    level_id: int,
+    *,
+    group_ids=(),
+    node_ids=None,
+    tags=None,
+    active: bool = True,
+    enabled: bool = True,
+    name: str | None = None,
+) -> int:
+    from app.fork.crud.speed import lock_commit_counter, next_commit_revision
+    from app.fork.models.speed_rules import SpeedRule, speed_rule_groups, speed_rule_nodes
+
+    async with TestSession() as db:
+        await lock_commit_counter(db)
+        revision = await next_commit_revision(db)
+        rule = SpeedRule(
+            name=name or unique_name("rule"),
+            level_id=level_id,
+            active=active,
+            state_revision=revision,
+            nodes_limited=node_ids is not None,
+            inbound_tags=sorted(tags) if tags is not None else None,
+            enabled=enabled,
+        )
+        db.add(rule)
+        await db.flush()
+        if group_ids:
+            await db.execute(
+                speed_rule_groups.insert(), [{"rule_id": rule.id, "group_id": group_id} for group_id in group_ids]
+            )
+        if node_ids:
+            await db.execute(
+                speed_rule_nodes.insert(), [{"rule_id": rule.id, "node_id": node_id} for node_id in node_ids]
+            )
+        await db.commit()
+        return rule.id
+
+
+async def seed_members(rule_id: int, user_ids) -> int:
+    from app.fork.crud.speed import lock_commit_counter, next_commit_revision
+    from app.fork.models.speed import UserSpeedAssignment
+    from app.fork.models.speed_rules import SpeedRuleMember, UserSpeedGroupCap
+
+    async with TestSession() as db:
+        await lock_commit_counter(db)
+        revision = await next_commit_revision(db)
+        user_ids = list(user_ids)
+        db.add_all([SpeedRuleMember(user_id=user_id, rule_id=rule_id) for user_id in user_ids])
+        personal = set(
+            (
+                await db.execute(select(UserSpeedAssignment.user_id).where(UserSpeedAssignment.user_id.in_(user_ids)))
+            ).scalars()
+        )
+        for user_id in user_ids:
+            if user_id in personal:
+                continue
+            held = await db.get(UserSpeedGroupCap, user_id)
+            if held is None:
+                db.add(UserSpeedGroupCap(user_id=user_id, cap_revision=revision))
+            else:
+                held.cap_revision = revision
+        await db.commit()
+        return revision
+
+
+async def restamp_group_caps(user_ids) -> int:
+    from sqlalchemy import update
+
+    from app.fork.crud.speed import lock_commit_counter, next_commit_revision
+    from app.fork.models.speed_rules import UserSpeedGroupCap
+
+    async with TestSession() as db:
+        await lock_commit_counter(db)
+        revision = await next_commit_revision(db)
+        await db.execute(
+            update(UserSpeedGroupCap).where(UserSpeedGroupCap.user_id.in_(list(user_ids))).values(cap_revision=revision)
+        )
+        await db.commit()
+        return revision
+
+
+async def set_rule_flags(rule_id: int, **values) -> int:
+    from sqlalchemy import update
+
+    from app.fork.crud.speed import lock_commit_counter, next_commit_revision
+    from app.fork.models.speed_rules import SpeedRule
+
+    async with TestSession() as db:
+        await lock_commit_counter(db)
+        revision = await next_commit_revision(db)
+        await db.execute(update(SpeedRule).where(SpeedRule.id == rule_id).values(state_revision=revision, **values))
+        await db.commit()
+        return revision
+
+
+async def raise_marker(revision: int) -> None:
+    from app.fork.crud.speed_rules import raise_fanout
+
+    async with TestSession() as db:
+        await raise_fanout(db, revision)
+        await db.commit()
+
+
+async def drop_rules(rule_ids) -> None:
+    from sqlalchemy import delete
+
+    from app.fork.models.speed_rules import SpeedRule, SpeedRuleMember, UserSpeedGroupCap
+
+    rule_ids = list(rule_ids)
+    if not rule_ids:
+        return
+    async with TestSession() as db:
+        members = list(
+            (await db.execute(select(SpeedRuleMember.user_id).where(SpeedRuleMember.rule_id.in_(rule_ids)))).scalars()
+        )
+        await db.execute(delete(SpeedRuleMember).where(SpeedRuleMember.rule_id.in_(rule_ids)))
+        if members:
+            await db.execute(delete(UserSpeedGroupCap).where(UserSpeedGroupCap.user_id.in_(members)))
+        await db.execute(delete(SpeedRule).where(SpeedRule.id.in_(rule_ids)))
+        await db.commit()
+
+
+async def drop_groups(group_ids) -> None:
+    from app.db.models import Group
+
+    await drop_rows(Group, group_ids)

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime as dt, timedelta as td
 from enum import StrEnum
 
-from sqlalchemy import and_, delete, func, insert, not_, or_, select, update
+from sqlalchemy import and_, delete, false, func, insert, not_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -29,6 +29,8 @@ from app.fork.models.speed import (
     UserSpeedAssignment,
     user_speed_nodes,
 )
+from app.fork.models.speed_rules import SpeedRule, SpeedRuleMember, UserSpeedGroupCap, speed_rule_nodes
+from app.fork.speed_merge import MergedCap, RuleCap, merge
 from app.fork.speed_wire import SpeedEntry, mbps_to_bps, speed_email
 
 BACKOFF_BASE_SECONDS = 30
@@ -135,6 +137,44 @@ def cap_entry(
 
 def clear_entry(user_id: int, revision: int) -> SpeedEntry:
     return SpeedEntry(speed_email(user_id), 0, 0, revision)
+
+
+def group_entry(user_id: int, revision: int, merged: MergedCap | None) -> SpeedEntry:
+    if merged is None:
+        return clear_entry(user_id, revision)
+    return cap_entry(user_id, revision, merged.down_mbps, merged.up_mbps, Scope(None, merged.inbound_tags))
+
+
+@dataclass(frozen=True)
+class RuleState:
+    rule_id: int
+    down_mbps: int
+    up_mbps: int | None
+    inbound_tags: tuple[str, ...] | None
+    nodes: frozenset[int] | None
+    live: bool
+
+    def covers(self, node_id: int) -> bool:
+        return self.nodes is None or node_id in self.nodes
+
+    def cap(self) -> RuleCap:
+        return RuleCap(self.rule_id, self.down_mbps, self.up_mbps, self.inbound_tags)
+
+
+def live_covering(states: Mapping[int, RuleState], node_id: int) -> list[int]:
+    return sorted(rule_id for rule_id, state in states.items() if state.live and state.covers(node_id))
+
+
+class MergeCache:
+    def __init__(self, states: Mapping[int, RuleState]) -> None:
+        self.states = states
+        self.merged: dict[frozenset[int], MergedCap | None] = {}
+
+    def __call__(self, rule_ids: Iterable[int]) -> MergedCap | None:
+        key = frozenset(rule_ids)
+        if key not in self.merged:
+            self.merged[key] = merge(self.states[rule_id].cap() for rule_id in key if rule_id in self.states)
+        return self.merged[key]
 
 
 def backoff_seconds(attempts: int) -> int:
@@ -354,6 +394,95 @@ def _in_scope(node_id: int):
     return or_(UserSpeedAssignment.nodes_limited.is_(False), UserSpeedAssignment.user_id.in_(chosen))
 
 
+async def rule_states(db: AsyncSession, *, for_update: bool = False) -> dict[int, RuleState]:
+    statement = (
+        select(
+            SpeedRule.id,
+            SpeedRule.enabled,
+            SpeedRule.active,
+            SpeedRule.nodes_limited,
+            SpeedRule.inbound_tags,
+            SpeedLevel.down_mbps,
+            SpeedLevel.up_mbps,
+        )
+        .join(SpeedLevel, SpeedLevel.id == SpeedRule.level_id)
+        .order_by(SpeedRule.id)
+    )
+    if for_update:
+        statement = statement.with_for_update()
+    rows = (await db.execute(statement)).all()
+    if not rows:
+        return {}
+    chosen: dict[int, set[int]] = defaultdict(set)
+    limited = [rule_id for rule_id, _, _, nodes_limited, _, _, _ in rows if nodes_limited]
+    if limited:
+        node_rows = select(speed_rule_nodes.c.rule_id, speed_rule_nodes.c.node_id).where(
+            speed_rule_nodes.c.rule_id.in_(limited)
+        )
+        for rule_id, node_id in (await db.execute(node_rows)).all():
+            chosen[rule_id].add(node_id)
+    return {
+        rule_id: RuleState(
+            rule_id,
+            down_mbps,
+            up_mbps,
+            entry_points(tags) if tags is not None else None,
+            frozenset(chosen.get(rule_id, ())) if nodes_limited else None,
+            bool(enabled) and bool(active),
+        )
+        for rule_id, enabled, active, nodes_limited, tags, down_mbps, up_mbps in rows
+    }
+
+
+def _personal_users():
+    return select(UserSpeedAssignment.user_id)
+
+
+async def _group_memberships(
+    db: AsyncSession, rule_ids: Sequence[int], user_ids: Sequence[int] | None = None
+) -> dict[int, tuple[int, set[int]]]:
+    found: dict[int, tuple[int, set[int]]] = {}
+    if not rule_ids:
+        return found
+    statement = (
+        select(SpeedRuleMember.user_id, UserSpeedGroupCap.cap_revision, SpeedRuleMember.rule_id)
+        .join(UserSpeedGroupCap, UserSpeedGroupCap.user_id == SpeedRuleMember.user_id)
+        .where(SpeedRuleMember.rule_id.in_(list(rule_ids)), SpeedRuleMember.user_id.not_in(_personal_users()))
+        .order_by(SpeedRuleMember.user_id, SpeedRuleMember.rule_id)
+    )
+    chunks = [None] if user_ids is None else list(chunked(list(user_ids)))
+    for chunk in chunks:
+        bounded = statement if chunk is None else statement.where(SpeedRuleMember.user_id.in_(chunk))
+        for user_id, revision, rule_id in (await db.execute(bounded)).all():
+            found.setdefault(user_id, (revision, set()))[1].add(rule_id)
+    return found
+
+
+async def _group_entries(db: AsyncSession, node_id: int, states: Mapping[int, RuleState]) -> list[SpeedEntry]:
+    merged = MergeCache(states)
+    memberships = await _group_memberships(db, live_covering(states, node_id))
+    return [group_entry(user_id, revision, merged(rule_ids)) for user_id, (revision, rule_ids) in memberships.items()]
+
+
+async def group_plan_entries(
+    db: AsyncSession, user_id: int, revision: int, states: Mapping[int, RuleState] | None = None
+) -> tuple[SpeedEntry, dict[int, SpeedEntry]]:
+    states = await rule_states(db) if states is None else states
+    rule_ids = (
+        (await db.execute(select(SpeedRuleMember.rule_id).where(SpeedRuleMember.user_id == user_id))).scalars().all()
+    )
+    live = [states[rule_id] for rule_id in rule_ids if rule_id in states and states[rule_id].live]
+    merged = MergeCache(states)
+    everywhere = [state.rule_id for state in live if state.nodes is None]
+    fallback = group_entry(user_id, revision, merged(everywhere))
+    chosen = sorted({node_id for state in live if state.nodes is not None for node_id in state.nodes})
+    per_node = {
+        node_id: group_entry(user_id, revision, merged([state.rule_id for state in live if state.covers(node_id)]))
+        for node_id in chosen
+    }
+    return fallback, per_node
+
+
 async def _cap_entries(db: AsyncSession, node_id: int) -> list[SpeedEntry]:
     rows = await db.execute(
         select(
@@ -367,10 +496,15 @@ async def _cap_entries(db: AsyncSession, node_id: int) -> list[SpeedEntry]:
         .where(_in_scope(node_id))
         .order_by(UserSpeedAssignment.user_id)
     )
-    return [
+    personal = [
         cap_entry(user_id, revision, down, up, Scope(None, entry_points(tags)))
         for user_id, revision, down, up, tags in rows.all()
     ]
+    states = await rule_states(db)
+    if not states:
+        return personal
+    grouped = await _group_entries(db, node_id, states)
+    return sorted([*personal, *grouped], key=user_id_of)
 
 
 async def speed_snapshot(db: AsyncSession, node_id: int) -> tuple[int, list[SpeedEntry]]:
@@ -428,9 +562,11 @@ async def pending_for_node(db: AsyncSession, node_id: int, now: dt, limit: int) 
     removals = await db.execute(
         select(PerNodeCapStatus.user_id, PerNodeCapStatus.revision)
         .outerjoin(UserSpeedAssignment, UserSpeedAssignment.user_id == PerNodeCapStatus.user_id)
+        .outerjoin(UserSpeedGroupCap, UserSpeedGroupCap.user_id == PerNodeCapStatus.user_id)
         .where(
             PerNodeCapStatus.node_id == node_id,
             UserSpeedAssignment.user_id.is_(None),
+            UserSpeedGroupCap.user_id.is_(None),
             PerNodeCapStatus.state != CapState.not_supported,
             _due(now),
         )
@@ -438,18 +574,109 @@ async def pending_for_node(db: AsyncSession, node_id: int, now: dt, limit: int) 
         .limit(limit)
     )
     entries.extend(clear_entry(user_id, revision) for user_id, revision in removals.all())
+    entries.extend(await _pending_group(db, node_id, now, limit))
     return entries
 
 
-async def forget_covered_removals(db: AsyncSession, node_id: int, snapshot_revision: int) -> None:
-    capped = select(UserSpeedAssignment.user_id)
+async def _pending_group(db: AsyncSession, node_id: int, now: dt, limit: int) -> list[SpeedEntry]:
+    states = await rule_states(db)
+    covering = live_covering(states, node_id)
+    if covering:
+        members = select(SpeedRuleMember.user_id).where(SpeedRuleMember.rule_id.in_(covering))
+        covered = UserSpeedGroupCap.user_id.in_(members)
+    else:
+        covered = false()
+    status_join = and_(PerNodeCapStatus.user_id == UserSpeedGroupCap.user_id, PerNodeCapStatus.node_id == node_id)
+    behind = and_(
+        PerNodeCapStatus.confirmed_revision < UserSpeedGroupCap.cap_revision,
+        or_(PerNodeCapStatus.state != CapState.not_applied, _due(now)),
+        not_(
+            and_(
+                PerNodeCapStatus.state == CapState.not_supported,
+                PerNodeCapStatus.revision >= UserSpeedGroupCap.cap_revision,
+            )
+        ),
+    )
+    rows = (
+        await db.execute(
+            select(UserSpeedGroupCap.user_id, UserSpeedGroupCap.cap_revision, covered.label("covered"))
+            .outerjoin(PerNodeCapStatus, status_join)
+            .where(
+                UserSpeedGroupCap.user_id.not_in(_personal_users()),
+                or_(
+                    and_(covered, PerNodeCapStatus.user_id.is_(None)),
+                    and_(PerNodeCapStatus.user_id.is_not(None), behind),
+                ),
+            )
+            .order_by(UserSpeedGroupCap.user_id)
+            .limit(limit)
+        )
+    ).all()
+    if not rows:
+        return []
+    memberships = await _group_memberships(db, covering, [user_id for user_id, _, in_scope in rows if in_scope])
+    merged = MergeCache(states)
+    return [
+        group_entry(user_id, revision, merged(memberships[user_id][1]) if user_id in memberships else None)
+        for user_id, revision, _ in rows
+    ]
+
+
+def _stateless():
+    return and_(PerNodeCapStatus.user_id.not_in(_personal_users()), PerNodeCapStatus.user_id.not_in(_group_users()))
+
+
+def _group_users():
+    return select(UserSpeedGroupCap.user_id)
+
+
+async def forget_covered_removals(
+    db: AsyncSession, node_id: int, snapshot_revision: int, listed: Iterable[int]
+) -> None:
     await db.execute(
         delete(PerNodeCapStatus).where(
             PerNodeCapStatus.node_id == node_id,
             PerNodeCapStatus.revision <= snapshot_revision,
-            PerNodeCapStatus.user_id.not_in(capped),
+            _stateless(),
         )
     )
+    await _confirm_unlisted(db, node_id, snapshot_revision, set(listed))
+
+
+async def _confirm_unlisted(db: AsyncSession, node_id: int, snapshot_revision: int, listed: set[int]) -> None:
+    rows = (
+        await db.execute(
+            select(PerNodeCapStatus.user_id, PerNodeCapStatus.state, PerNodeCapStatus.confirmed_revision)
+            .where(PerNodeCapStatus.node_id == node_id, not_(_stateless()))
+            .order_by(PerNodeCapStatus.user_id)
+        )
+    ).all()
+    unlisted = [row for row in rows if row[0] not in listed]
+    if not unlisted:
+        return
+    wire = await cap_revisions(db, [user_id for user_id, _, _ in unlisted])
+    stale = [
+        user_id
+        for user_id, state, confirmed in unlisted
+        if user_id in wire
+        and wire[user_id] <= snapshot_revision
+        and (state != CapState.applied or (confirmed or 0) < wire[user_id])
+    ]
+    now = dt.now(UTC)
+    highest = func.max if db.get_bind().dialect.name == "sqlite" else func.greatest
+    for chunk in chunked(stale):
+        await db.execute(
+            update(PerNodeCapStatus)
+            .where(PerNodeCapStatus.node_id == node_id, PerNodeCapStatus.user_id.in_(chunk))
+            .values(
+                state=CapState.applied,
+                confirmed_revision=highest(PerNodeCapStatus.confirmed_revision, snapshot_revision),
+                reason=None,
+                attempts=0,
+                next_attempt_at=None,
+                confirmed_at=now,
+            )
+        )
 
 
 def _new_row(node_id: int, outcome: Outcome) -> PerNodeCapStatus:
@@ -496,12 +723,18 @@ def _unsupported(row: PerNodeCapStatus, outcome: Outcome) -> None:
 async def cap_revisions(db: AsyncSession, user_ids: Sequence[int]) -> dict[int, int]:
     found: dict[int, int] = {}
     for chunk in chunked(list(user_ids)):
-        rows = await db.execute(
+        grouped = await db.execute(
+            select(UserSpeedGroupCap.user_id, UserSpeedGroupCap.cap_revision).where(
+                UserSpeedGroupCap.user_id.in_(chunk)
+            )
+        )
+        found.update(grouped.all())
+        personal = await db.execute(
             select(UserSpeedAssignment.user_id, UserSpeedAssignment.cap_revision).where(
                 UserSpeedAssignment.user_id.in_(chunk)
             )
         )
-        found.update(rows.all())
+        found.update(personal.all())
     return found
 
 
