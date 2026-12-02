@@ -1,5 +1,6 @@
 import os
 import random
+from collections import defaultdict
 from dataclasses import replace
 
 import pytest
@@ -11,7 +12,8 @@ from app.db.crud import bulk as bulk_crud, user as user_crud
 from app.db.models import Group
 from app.fork.crud import speed as speed_crud, speed_rules as rules_crud
 from app.fork.crud.speed_rules import RuleDraft
-from app.fork.models.speed import CapState
+from app.fork.models.speed import CapState, UserSpeedAssignment, user_speed_nodes
+from app.fork.models.speed_rules import SpeedRule, SpeedRuleMember, UserSpeedGroupCap, speed_rule_nodes
 from app.fork.operation import speed_push
 from app.fork.operation.node_connect_generation import bump_connect_generation
 from app.fork.speed_schedule import ALWAYS, EVERY_DAY, WINDOW, next_change
@@ -108,6 +110,68 @@ class FaultyNode(SpeedNode):
         self.duplicate_next = 0
         self.lose_responses = 0
         self.answer_nothing = 0
+
+
+async def read_coverage(db, user_ids, rule_ids, node_ids) -> dict[int, set[str]]:
+    users = sorted(user_ids)
+    rules = sorted(rule_ids)
+    personal = dict(
+        (
+            await db.execute(
+                select(UserSpeedAssignment.user_id, UserSpeedAssignment.nodes_limited).where(
+                    UserSpeedAssignment.user_id.in_(users)
+                )
+            )
+        ).all()
+    )
+    chosen: dict[int, set[int]] = defaultdict(set)
+    for user_id, node_id in (
+        await db.execute(
+            select(user_speed_nodes.c.user_id, user_speed_nodes.c.node_id).where(user_speed_nodes.c.user_id.in_(users))
+        )
+    ).all():
+        chosen[user_id].add(node_id)
+    capped = set(
+        (await db.execute(select(UserSpeedGroupCap.user_id).where(UserSpeedGroupCap.user_id.in_(users)))).scalars()
+    )
+    member_rules: dict[int, set[int]] = defaultdict(set)
+    for user_id, rule_id in (
+        await db.execute(
+            select(SpeedRuleMember.user_id, SpeedRuleMember.rule_id).where(SpeedRuleMember.user_id.in_(users))
+        )
+    ).all():
+        member_rules[user_id].add(rule_id)
+    live = {
+        rule_id: bool(limited)
+        for rule_id, enabled, active, limited in (
+            await db.execute(
+                select(SpeedRule.id, SpeedRule.enabled, SpeedRule.active, SpeedRule.nodes_limited).where(
+                    SpeedRule.id.in_(rules)
+                )
+            )
+        ).all()
+        if enabled and active
+    }
+    rule_nodes: dict[int, set[int]] = defaultdict(set)
+    for rule_id, node_id in (
+        await db.execute(
+            select(speed_rule_nodes.c.rule_id, speed_rule_nodes.c.node_id).where(speed_rule_nodes.c.rule_id.in_(rules))
+        )
+    ).all():
+        rule_nodes[rule_id].add(node_id)
+    covered: dict[int, set[str]] = {node_id: set() for node_id in node_ids}
+    for user_id in users:
+        for node_id in node_ids:
+            if user_id in personal:
+                held = not personal[user_id] or node_id in chosen[user_id]
+            else:
+                held = user_id in capped and any(
+                    rule_id in live and (not live[rule_id] or node_id in rule_nodes[rule_id])
+                    for rule_id in member_rules[user_id]
+                )
+            if held:
+                covered[node_id].add(str(user_id))
+    return covered
 
 
 def _scope_text(scope: speed_crud.Scope) -> str:
@@ -221,9 +285,10 @@ class Model:
             self.fail(problems + self.violations)
 
     async def observe(self) -> None:
-        expected = expected_caps(await self.truth(), self.node_ids, self.fleet.clock)
+        async with self.session() as db:
+            await consistent_reads(db)
+            covered = await read_coverage(db, self.user_ids, self.world.rule_ids, self.node_ids)
         capped = {node_id: set(node.model.enforced()) for node_id, node in self.nodes.items()}
-        covered = {node_id: set(caps) for node_id, caps in expected.items()}
         if self.previous is not None:
             covered_before, capped_before = self.previous
             for node_id in self.node_ids:
@@ -441,6 +506,7 @@ class Model:
         if plans:
             self.delivered = True
             await speed_push.push_entries(plans)
+            self.previous = None
         return f"late push of {len(plans)} plan(s)"
 
     async def assign(self) -> str:
