@@ -1,7 +1,7 @@
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime as dt, timedelta as td
 from enum import StrEnum
 
@@ -30,8 +30,9 @@ from app.fork.models.speed import (
     user_speed_nodes,
 )
 from app.fork.models.speed_rules import SpeedRule, SpeedRuleMember, UserSpeedGroupCap, speed_rule_nodes
-from app.fork.speed_merge import MergedCap, RuleCap, merge
-from app.fork.speed_wire import SpeedEntry, mbps_to_bps, speed_email
+from app.fork.speed_merge import MergedCap, RuleCap, merge, warnings as merge_warnings
+from app.fork.speed_schedule import ZoneUnavailable, active_at, next_change
+from app.fork.speed_wire import PushPlan, SpeedEntry, mbps_to_bps, speed_email
 
 BACKOFF_BASE_SECONDS = 30
 BACKOFF_MAX_SECONDS = 3600
@@ -47,6 +48,10 @@ CORE_NAMES = {
     CoreType.mtproto: "mtproto",
 }
 XRAY_WIREGUARD = "wireguard (xray)"
+SOURCE_PERSONAL = "personal"
+SOURCE_GROUP = "group"
+SOURCE_NONE = "none"
+CONFIRMATION_REFRESH = td(seconds=3600)
 
 
 class DeliveryResult(StrEnum):
@@ -66,6 +71,13 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class EffectiveCap:
+    down_mbps: int
+    up_mbps: int | None
+    inbound_tags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class NodeCapView:
     node_id: int
     node_name: str
@@ -73,6 +85,19 @@ class NodeCapView:
     reason: str | None
     confirmed_at: dt | None
     uncapped_backends: list[str] = field(default_factory=list)
+    effective: EffectiveCap | None = None
+    from_rules: tuple[int, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class UserRuleView:
+    id: int
+    name: str
+    active_now: bool | None
+    active_applied: bool
+    next_change_at: dt | None
+    overridden: bool
 
 
 @dataclass(frozen=True)
@@ -100,6 +125,8 @@ class UserCapView:
     cap_revision: int | None
     per_node: list[NodeCapView]
     scope: Scope | None = None
+    source: str = SOURCE_NONE
+    rules: list[UserRuleView] = field(default_factory=list)
 
 
 IN_CHUNK = 500
@@ -244,18 +271,25 @@ async def level_users_count(db: AsyncSession, level_id: int) -> int:
     return (await db.execute(statement)).scalar_one()
 
 
-async def levels_with_counts(db: AsyncSession) -> list[tuple[SpeedLevel, int]]:
-    counts = (
+async def level_rules_count(db: AsyncSession, level_id: int) -> int:
+    statement = select(SpeedRule.id).where(SpeedRule.level_id == level_id).with_for_update()
+    return len((await db.execute(statement)).scalars().all())
+
+
+async def levels_with_counts(db: AsyncSession) -> list[tuple[SpeedLevel, int, int]]:
+    users = (
         select(UserSpeedAssignment.level_id, func.count().label("users"))
         .group_by(UserSpeedAssignment.level_id)
         .subquery()
     )
+    rules = select(SpeedRule.level_id, func.count().label("rules")).group_by(SpeedRule.level_id).subquery()
     rows = await db.execute(
-        select(SpeedLevel, func.coalesce(counts.c.users, 0))
-        .outerjoin(counts, counts.c.level_id == SpeedLevel.id)
+        select(SpeedLevel, func.coalesce(users.c.users, 0), func.coalesce(rules.c.rules, 0))
+        .outerjoin(users, users.c.level_id == SpeedLevel.id)
+        .outerjoin(rules, rules.c.level_id == SpeedLevel.id)
         .order_by(SpeedLevel.down_mbps, SpeedLevel.id)
     )
-    return [(level, users) for level, users in rows.all()]
+    return [(level, users_using, rules_using) for level, users_using, rules_using in rows.all()]
 
 
 async def _owe_removal(db: AsyncSession, user_id: int, revision: int) -> None:
@@ -311,9 +345,44 @@ async def _replace_scope_nodes(db: AsyncSession, user_id: int, nodes: frozenset[
         )
 
 
+async def _stamp_group_cap(db: AsyncSession, user_id: int, revision: int) -> None:
+    table = UserSpeedGroupCap.__table__
+    now = dt.now(UTC)
+    stamped = await db.execute(
+        update(table).where(table.c.user_id == user_id).values(cap_revision=revision, updated_at=now)
+    )
+    if stamped.rowcount == 0:
+        await db.execute(insert(table).values(user_id=user_id, cap_revision=revision, updated_at=now))
+
+
+async def _await_confirmation(db: AsyncSession, user_id: int, revision: int) -> None:
+    table = PerNodeCapStatus.__table__
+    await db.execute(
+        update(table)
+        .where(table.c.user_id == user_id, table.c.state != CapState.not_supported)
+        .values(state=CapState.not_applied, revision=revision, reason=None, attempts=0, next_attempt_at=None)
+    )
+
+
+async def _clear_personal(db: AsyncSession, user_id: int, row: UserSpeedAssignment) -> list[PushPlan]:
+    rule_ids = await _member_rules(db, user_id, for_update=True)
+    states = await rule_states(db, for_update=True) if rule_ids else {}
+    revision = await next_commit_revision(db)
+    await db.execute(delete(user_speed_nodes).where(user_speed_nodes.c.user_id == user_id))
+    await db.delete(row)
+    await db.flush()
+    if not rule_ids:
+        await _owe_removal(db, user_id, revision)
+        return [PushPlan(clear_entry(user_id, revision))]
+    await _stamp_group_cap(db, user_id, revision)
+    await _await_confirmation(db, user_id, revision)
+    fallback, per_node = _group_plan(user_id, revision, rule_ids, states)
+    return [PushPlan(fallback, per_node)]
+
+
 async def assign_level(
     db: AsyncSession, user_id: int, level: SpeedLevel | None, scope: Scope = EVERYWHERE
-) -> list[SpeedEntry]:
+) -> list[PushPlan]:
     scope = Scope(scope.nodes, entry_points(scope.inbound_tags))
     await lock_commit_counter(db)
     wanted = None
@@ -333,13 +402,10 @@ async def assign_level(
     desired = (wanted.id, scope) if wanted is not None else None
     if current == desired:
         return []
-    revision = await next_commit_revision(db)
     if wanted is None:
-        await db.execute(delete(user_speed_nodes).where(user_speed_nodes.c.user_id == user_id))
-        await db.delete(row)
-        await db.flush()
-        await _owe_removal(db, user_id, revision)
-        return [clear_entry(user_id, revision)]
+        return await _clear_personal(db, user_id, row)
+    revision = await next_commit_revision(db)
+    await db.execute(delete(UserSpeedGroupCap).where(UserSpeedGroupCap.user_id == user_id))
     stored_tags = list(scope.inbound_tags) or None
     if row is None:
         db.add(
@@ -359,10 +425,45 @@ async def assign_level(
         row.inbound_tags = stored_tags
     await db.flush()
     await _replace_scope_nodes(db, user_id, scope.nodes)
-    return [cap_entry(user_id, revision, wanted.down_mbps, wanted.up_mbps, scope)]
+    return [PushPlan(cap_entry(user_id, revision, wanted.down_mbps, wanted.up_mbps, scope))]
 
 
-async def restamp_level(db: AsyncSession, level: SpeedLevel) -> list[SpeedEntry]:
+def _level_members(level_id: int):
+    return (
+        select(SpeedRuleMember.user_id)
+        .join(SpeedRule, SpeedRule.id == SpeedRuleMember.rule_id)
+        .where(SpeedRule.level_id == level_id)
+    )
+
+
+async def _level_reaches_group_caps(db: AsyncSession, level_id: int) -> bool:
+    found = await db.execute(
+        select(UserSpeedGroupCap.user_id)
+        .join(SpeedRuleMember, SpeedRuleMember.user_id == UserSpeedGroupCap.user_id)
+        .join(SpeedRule, SpeedRule.id == SpeedRuleMember.rule_id)
+        .where(SpeedRule.level_id == level_id)
+        .limit(1)
+        .with_for_update()
+    )
+    return found.first() is not None
+
+
+async def _restamp_group_caps(db: AsyncSession, level_id: int, revision: int) -> bool:
+    from app.fork.crud.speed_rules import raise_fanout
+
+    table = UserSpeedGroupCap.__table__
+    restamped = await db.execute(
+        update(table)
+        .where(table.c.user_id.in_(_level_members(level_id)))
+        .values(cap_revision=revision, updated_at=dt.now(UTC))
+    )
+    if not restamped.rowcount:
+        return False
+    await raise_fanout(db, revision)
+    return True
+
+
+async def restamp_level(db: AsyncSession, level: SpeedLevel) -> tuple[list[PushPlan], bool]:
     table = UserSpeedAssignment.__table__
     rows = (
         await db.execute(
@@ -372,21 +473,28 @@ async def restamp_level(db: AsyncSession, level: SpeedLevel) -> list[SpeedEntry]
             .with_for_update()
         )
     ).all()
-    if not rows:
-        return []
+    grouped = await _level_reaches_group_caps(db, level.id)
+    if not rows and not grouped:
+        return [], False
     revision = await next_commit_revision(db)
-    await db.execute(update(table).where(table.c.level_id == level.id).values(cap_revision=revision))
-    nodes = await _scope_nodes(db, [user_id for user_id, _, _ in rows], for_update=True)
-    return [
-        cap_entry(
-            user_id,
-            revision,
-            level.down_mbps,
-            level.up_mbps,
-            _scope_of(nodes_limited, inbound_tags, nodes.get(user_id, set())),
-        )
-        for user_id, nodes_limited, inbound_tags in rows
-    ]
+    plans = []
+    if rows:
+        await db.execute(update(table).where(table.c.level_id == level.id).values(cap_revision=revision))
+        nodes = await _scope_nodes(db, [user_id for user_id, _, _ in rows], for_update=True)
+        plans = [
+            PushPlan(
+                cap_entry(
+                    user_id,
+                    revision,
+                    level.down_mbps,
+                    level.up_mbps,
+                    _scope_of(nodes_limited, inbound_tags, nodes.get(user_id, set())),
+                )
+            )
+            for user_id, nodes_limited, inbound_tags in rows
+        ]
+    fanned_out = await _restamp_group_caps(db, level.id, revision) if grouped else False
+    return plans, fanned_out
 
 
 def _in_scope(node_id: int):
@@ -419,6 +527,8 @@ async def rule_states(db: AsyncSession, *, for_update: bool = False) -> dict[int
         node_rows = select(speed_rule_nodes.c.rule_id, speed_rule_nodes.c.node_id).where(
             speed_rule_nodes.c.rule_id.in_(limited)
         )
+        if for_update:
+            node_rows = node_rows.with_for_update()
         for rule_id, node_id in (await db.execute(node_rows)).all():
             chosen[rule_id].add(node_id)
     return {
@@ -464,13 +574,18 @@ async def _group_entries(db: AsyncSession, node_id: int, states: Mapping[int, Ru
     return [group_entry(user_id, revision, merged(rule_ids)) for user_id, (revision, rule_ids) in memberships.items()]
 
 
-async def group_plan_entries(
-    db: AsyncSession, user_id: int, revision: int, states: Mapping[int, RuleState] | None = None
-) -> tuple[SpeedEntry, dict[int, SpeedEntry]]:
-    states = await rule_states(db) if states is None else states
-    rule_ids = (
-        (await db.execute(select(SpeedRuleMember.rule_id).where(SpeedRuleMember.user_id == user_id))).scalars().all()
+async def _member_rules(db: AsyncSession, user_id: int, *, for_update: bool = False) -> list[int]:
+    statement = (
+        select(SpeedRuleMember.rule_id).where(SpeedRuleMember.user_id == user_id).order_by(SpeedRuleMember.rule_id)
     )
+    if for_update:
+        statement = statement.with_for_update()
+    return list((await db.execute(statement)).scalars().all())
+
+
+def _group_plan(
+    user_id: int, revision: int, rule_ids: Iterable[int], states: Mapping[int, RuleState]
+) -> tuple[SpeedEntry, dict[int, SpeedEntry]]:
     live = [states[rule_id] for rule_id in rule_ids if rule_id in states and states[rule_id].live]
     merged = MergeCache(states)
     everywhere = [state.rule_id for state in live if state.nodes is None]
@@ -481,6 +596,18 @@ async def group_plan_entries(
         for node_id in chosen
     }
     return fallback, per_node
+
+
+async def group_plan_entries(
+    db: AsyncSession,
+    user_id: int,
+    revision: int,
+    states: Mapping[int, RuleState] | None = None,
+    *,
+    for_update: bool = False,
+) -> tuple[SpeedEntry, dict[int, SpeedEntry]]:
+    states = await rule_states(db, for_update=for_update) if states is None else states
+    return _group_plan(user_id, revision, await _member_rules(db, user_id, for_update=for_update), states)
 
 
 async def _cap_entries(db: AsyncSession, node_id: int) -> list[SpeedEntry]:
@@ -700,6 +827,23 @@ def _accept(row: PerNodeCapStatus, outcome: Outcome, wanted: int, now: dt) -> No
         row.reason = None
 
 
+def _as_utc(moment: dt) -> dt:
+    return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment
+
+
+def _settled(row: PerNodeCapStatus, outcome: Outcome, wanted: int, now: dt) -> bool:
+    return (
+        row.state == CapState.applied
+        and (row.confirmed_revision or 0) >= wanted
+        and row.revision >= outcome.entry.revision
+        and row.reason is None
+        and not row.attempts
+        and row.next_attempt_at is None
+        and row.confirmed_at is not None
+        and abs(now - _as_utc(row.confirmed_at)) < CONFIRMATION_REFRESH
+    )
+
+
 def _fail(row: PerNodeCapStatus, outcome: Outcome, now: dt) -> None:
     same = row.revision == outcome.entry.revision and row.state == CapState.not_applied
     row.state = CapState.not_applied
@@ -785,7 +929,8 @@ async def record_outcomes(db: AsyncSession, node_id: int, outcomes: Iterable[Out
             row = rows[outcome.user_id] = _new_row(node_id, outcome)
             db.add(row)
         if outcome.result == DeliveryResult.accepted:
-            _accept(row, outcome, cap, now)
+            if not _settled(row, outcome, cap, now):
+                _accept(row, outcome, cap, now)
         elif (row.confirmed_revision or 0) >= cap or row.revision > outcome.entry.revision:
             continue
         elif outcome.result == DeliveryResult.unsupported:
@@ -872,7 +1017,145 @@ def _uncapped(cores: Sequence[CoreReach], user_tags: set[str]) -> list[str]:
     return sorted(names)
 
 
-async def user_cap_view(db: AsyncSession, user_id: int, cores: Mapping[int, CoreReach]) -> UserCapView:
+def _reach(
+    cores: Mapping[int, CoreReach],
+    extras: Mapping[int, list[int]],
+    user_tags: set[str],
+    node_id: int,
+    core_config_id: int | None,
+) -> tuple[CoreReach | None, list[str]]:
+    primary = cores.get(core_config_id or DEFAULT_CORE_ID) or cores.get(DEFAULT_CORE_ID)
+    attached = (cores.get(core_id) for core_id in extras.get(node_id, ()))
+    on_node = [core for core in (primary, *attached) if core is not None]
+    return primary, _uncapped(on_node, user_tags)
+
+
+async def _all_nodes(db: AsyncSession):
+    return (await db.execute(select(Node.id, Node.name, Node.status, Node.core_config_id).order_by(Node.id))).all()
+
+
+async def _member_rule_rows(db: AsyncSession, user_id: int) -> list[SpeedRule]:
+    statement = (
+        select(SpeedRule)
+        .join(SpeedRuleMember, SpeedRuleMember.rule_id == SpeedRule.id)
+        .where(SpeedRuleMember.user_id == user_id)
+        .order_by(SpeedRule.id)
+    )
+    return list((await db.execute(statement)).scalars().all())
+
+
+def _active_now(rule: SpeedRule, now: dt) -> bool | None:
+    try:
+        return active_at(rule, now)
+    except ZoneUnavailable:
+        return None
+
+
+def _rule_views(rules: Sequence[SpeedRule], now: dt, overridden: bool) -> list[UserRuleView]:
+    return [
+        UserRuleView(
+            rule.id,
+            rule.name,
+            _active_now(rule, now),
+            bool(rule.enabled) and bool(rule.active),
+            next_change(rule, now),
+            overridden,
+        )
+        for rule in rules
+    ]
+
+
+def _removal_unconfirmed(row: PerNodeCapStatus | None, revision: int) -> bool:
+    return row is not None and row.state != CapState.not_supported and (row.confirmed_revision or 0) < revision
+
+
+def _uncovered_node_view(node_id: int, name: str, row: PerNodeCapStatus | None, revision: int) -> NodeCapView:
+    confirmed_at = row.confirmed_at if row is not None else None
+    if row is not None and row.state == CapState.not_supported:
+        return NodeCapView(node_id, name, CapState.not_supported, row.reason, confirmed_at)
+    if not _removal_unconfirmed(row, revision):
+        return NodeCapView(node_id, name, CapState.applied, None, confirmed_at)
+    return NodeCapView(node_id, name, CapState.not_applied, row.reason or REMOVAL_PENDING, confirmed_at)
+
+
+async def _removal_view(
+    db: AsyncSession, rows: Mapping[int, PerNodeCapStatus], rules: list[UserRuleView]
+) -> UserCapView:
+    names = {}
+    if rows:
+        names = dict((await db.execute(select(Node.id, Node.name).where(Node.id.in_(list(rows))))).all())
+    removals = [
+        NodeCapView(node_id, names.get(node_id, ""), CapState.not_applied, row.reason or REMOVAL_PENDING, None)
+        for node_id, row in sorted(rows.items())
+        if row.state != CapState.not_supported
+    ]
+    return UserCapView(None, None, removals, source=SOURCE_NONE, rules=rules)
+
+
+async def _personal_view(
+    db: AsyncSession,
+    assignment: UserSpeedAssignment,
+    level: SpeedLevel,
+    rows: Mapping[int, PerNodeCapStatus],
+    cores: Mapping[int, CoreReach],
+    rules: list[UserRuleView],
+) -> UserCapView:
+    scope = await read_scope(db, assignment)
+    user_tags = await _user_inbound_tags(db, assignment.user_id)
+    extras = await _node_cores(db)
+    cap = EffectiveCap(level.down_mbps, level.up_mbps, scope.inbound_tags)
+    views = []
+    for node_id, name, node_status, core_config_id in await _all_nodes(db):
+        if not scope.covers(node_id):
+            continue
+        primary, uncapped = _reach(cores, extras, user_tags, node_id, core_config_id)
+        seen = _node_view(node_id, name, node_status, rows.get(node_id), assignment.cap_revision, primary, uncapped)
+        views.append(replace(seen, effective=cap))
+    return UserCapView(level, assignment.cap_revision, views, scope, SOURCE_PERSONAL, rules)
+
+
+async def _group_view(
+    db: AsyncSession,
+    user_id: int,
+    revision: int,
+    member_rules: Sequence[SpeedRule],
+    rows: Mapping[int, PerNodeCapStatus],
+    cores: Mapping[int, CoreReach],
+    rules: list[UserRuleView],
+) -> UserCapView:
+    states = await rule_states(db)
+    mine = [states[rule.id] for rule in member_rules if rule.id in states]
+    merged = MergeCache(states)
+    user_tags = await _user_inbound_tags(db, user_id)
+    extras = await _node_cores(db)
+    views = []
+    for node_id, name, node_status, core_config_id in await _all_nodes(db):
+        row = rows.get(node_id)
+        covering = [state for state in mine if state.covers(node_id)]
+        if not covering and not _removal_unconfirmed(row, revision):
+            continue
+        live = [state for state in covering if state.live]
+        cap = merged(state.rule_id for state in live) if live else None
+        if cap is None:
+            views.append(_uncovered_node_view(node_id, name, row, revision))
+            continue
+        primary, uncapped = _reach(cores, extras, user_tags, node_id, core_config_id)
+        seen = _node_view(node_id, name, node_status, row, revision, primary, uncapped)
+        views.append(
+            replace(
+                seen,
+                effective=EffectiveCap(cap.down_mbps, cap.up_mbps, cap.inbound_tags),
+                from_rules=cap.rule_ids,
+                warnings=merge_warnings([state.cap() for state in live], cap),
+            )
+        )
+    return UserCapView(None, revision, views, None, SOURCE_GROUP, rules)
+
+
+async def user_cap_view(
+    db: AsyncSession, user_id: int, cores: Mapping[int, CoreReach], now: dt | None = None
+) -> UserCapView:
+    now = dt.now(UTC) if now is None else now
     found = (
         await db.execute(
             select(UserSpeedAssignment, SpeedLevel)
@@ -884,36 +1167,14 @@ async def user_cap_view(db: AsyncSession, user_id: int, cores: Mapping[int, Core
         row.node_id: row
         for row in (await db.execute(select(PerNodeCapStatus).where(PerNodeCapStatus.user_id == user_id))).scalars()
     }
-    if found is None:
-        names = {}
-        if rows:
-            names = dict((await db.execute(select(Node.id, Node.name).where(Node.id.in_(list(rows))))).all())
-        removals = [
-            NodeCapView(node_id, names.get(node_id, ""), CapState.not_applied, row.reason or REMOVAL_PENDING, None)
-            for node_id, row in sorted(rows.items())
-            if row.state != CapState.not_supported
-        ]
-        return UserCapView(None, None, removals)
-    assignment, level = found
-    scope = await read_scope(db, assignment)
-    user_tags = await _user_inbound_tags(db, user_id)
-    extras = await _node_cores(db)
-    nodes = (await db.execute(select(Node.id, Node.name, Node.status, Node.core_config_id).order_by(Node.id))).all()
-    views = []
-    for node_id, name, node_status, core_config_id in nodes:
-        if not scope.covers(node_id):
-            continue
-        primary = cores.get(core_config_id or DEFAULT_CORE_ID) or cores.get(DEFAULT_CORE_ID)
-        on_node = [core for core in (primary, *(cores.get(core_id) for core_id in extras[node_id])) if core is not None]
-        views.append(
-            _node_view(
-                node_id,
-                name,
-                node_status,
-                rows.get(node_id),
-                assignment.cap_revision,
-                primary,
-                _uncapped(on_node, user_tags),
-            )
-        )
-    return UserCapView(level, assignment.cap_revision, views, scope)
+    member_rules = await _member_rule_rows(db, user_id)
+    if found is not None:
+        assignment, level = found
+        return await _personal_view(db, assignment, level, rows, cores, _rule_views(member_rules, now, True))
+    rules = _rule_views(member_rules, now, False)
+    revision = (
+        await db.execute(select(UserSpeedGroupCap.cap_revision).where(UserSpeedGroupCap.user_id == user_id))
+    ).scalar()
+    if revision is None:
+        return await _removal_view(db, rows, rules)
+    return await _group_view(db, user_id, revision, member_rules, rows, cores, rules)

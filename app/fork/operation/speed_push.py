@@ -17,6 +17,7 @@ from app.fork.operation.node_extras import _connect_lock
 from app.fork.operation.node_messages import describe_error, scrub_credentials
 from app.fork.speed_wire import (
     SpeedEntry,
+    SpeedPush,
     bridge_speaks_entry_points,
     bridge_speaks_speed_caps,
     set_user_speeds_request,
@@ -424,10 +425,10 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
     return DeliveryResult.accepted
 
 
-async def _push_node(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> None:
+async def _push_node(node_id: int, pg_node, pushes: Sequence[SpeedPush]) -> None:
     if not await _healthy(pg_node):
         return
-    entries = [entry.for_node(node_id) for entry in entries]
+    entries = [push.for_node(node_id) for push in pushes]
     async with _state.lock(node_id):
         if _state.known_unsupported(node_id):
             await _record(node_id, _outcomes(entries, DeliveryResult.unsupported, NODE_UNSUPPORTED))
@@ -437,7 +438,7 @@ async def _push_node(node_id: int, pg_node, entries: Sequence[SpeedEntry]) -> No
                 return
 
 
-async def push_entries(entries: Sequence[SpeedEntry]) -> None:
+async def push_entries(entries: Sequence[SpeedPush]) -> None:
     if not entries:
         return
     nodes = list((await node_manager.get_nodes()).items())
@@ -451,14 +452,14 @@ async def push_entries(entries: Sequence[SpeedEntry]) -> None:
             )
 
 
-async def _push_quietly(entries: list[SpeedEntry]) -> None:
+async def _push_quietly(entries: list[SpeedPush]) -> None:
     try:
         await push_entries(entries)
     except Exception as exc:
         logger.warning(f"speed caps wait for the reconcile job after a failed push: {describe_error(exc)}")
 
 
-def schedule_push(entries: Sequence[SpeedEntry]) -> None:
+def schedule_push(entries: Sequence[SpeedPush]) -> None:
     if not entries or not runtime_settings.role.runs_node:
         return
     task = asyncio.create_task(_push_quietly(list(entries)), name="speed-cap-push")

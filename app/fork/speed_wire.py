@@ -39,8 +39,31 @@ class PushPlan:
     def revision(self) -> int:
         return self.fallback.revision
 
+    @property
+    def down_bps(self) -> int:
+        return self.fallback.down_bps
+
+    @property
+    def up_bps(self) -> int:
+        return self.fallback.up_bps
+
+    @property
+    def inbound_tags(self) -> tuple[str, ...]:
+        return self.fallback.inbound_tags
+
+    @property
+    def nodes(self) -> frozenset[int] | None:
+        return self.fallback.nodes
+
+    @property
+    def clears(self) -> bool:
+        return self.fallback.clears
+
     def for_node(self, node_id: int) -> SpeedEntry:
         return self.per_node.get(node_id, self.fallback).for_node(node_id)
+
+
+type SpeedPush = SpeedEntry | PushPlan
 
 
 def mbps_to_bps(mbps: int | None) -> int:
