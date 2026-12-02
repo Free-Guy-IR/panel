@@ -392,8 +392,9 @@ async def drop_rules(rule_ids) -> None:
             (await db.execute(select(SpeedRuleMember.user_id).where(SpeedRuleMember.rule_id.in_(rule_ids)))).scalars()
         )
         await db.execute(delete(SpeedRuleMember).where(SpeedRuleMember.rule_id.in_(rule_ids)))
-        if members:
-            await db.execute(delete(UserSpeedGroupCap).where(UserSpeedGroupCap.user_id.in_(members)))
+        for start in range(0, len(members), 500):
+            chunk = members[start : start + 500]
+            await db.execute(delete(UserSpeedGroupCap).where(UserSpeedGroupCap.user_id.in_(chunk)))
         await db.execute(delete(speed_rule_groups).where(speed_rule_groups.c.rule_id.in_(rule_ids)))
         await db.execute(delete(speed_rule_nodes).where(speed_rule_nodes.c.rule_id.in_(rule_ids)))
         await db.execute(delete(SpeedRule).where(SpeedRule.id.in_(rule_ids)))
