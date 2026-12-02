@@ -77,7 +77,6 @@ class XrayConfiguration(BaseSubscription):
             "trojan": self._build_trojan,
             "shadowsocks": self._build_shadowsocks,
             "hysteria": self._build_hysteria,
-            "hysteria2": self._build_hysteria2,
             "masque": self._build_masque,
             "wireguard": self._build_wireguard,
         }
@@ -544,15 +543,6 @@ class XrayConfiguration(BaseSubscription):
             address=address,
             inbound=inbound,
             user_settings={"auth": str(settings["auth"])},
-        )
-
-    def _build_hysteria2(self, address: str, inbound: SubscriptionInboundData, settings: dict) -> tuple:
-        """Build Hysteria2 as the Xray-shaped hysteria outbound clients already accept"""
-        return self._build_outbound(
-            protocol_type="hysteria",
-            address=address,
-            inbound=inbound.model_copy(update={"network": "hysteria"}),
-            user_settings={"auth": str(settings.get("password", ""))},
         )
 
     def _build_masque(self, address: str, inbound: SubscriptionInboundData, settings: dict) -> dict:

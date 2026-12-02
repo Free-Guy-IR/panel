@@ -392,7 +392,7 @@ class ClashConfiguration(BaseSubscription):
         node["tls"] = True
         sni = tls_config.sni if isinstance(tls_config.sni, str) else ""
 
-        if protocol in ("trojan", "hysteria", "hysteria2"):
+        if protocol in ("trojan", "hysteria"):
             node["sni"] = sni
         else:
             node["servername"] = sni
@@ -612,7 +612,6 @@ class ClashMetaConfiguration(ClashConfiguration):
             "trojan": self._build_trojan,
             "shadowsocks": self._build_shadowsocks,
             "hysteria": self._build_hysteria,
-            "hysteria2": self._build_hysteria2,
             "wireguard": self._build_wireguard,
         }
 
@@ -711,37 +710,6 @@ class ClashMetaConfiguration(ClashConfiguration):
         node["up"] = quic_params.get("brutalUp")
 
         self._apply_tls(node, inbound.tls_config, "hysteria")
-        self._apply_mux(node, inbound.mux_settings)
-
-        return self._normalize_and_remove_none_values(node)
-
-    def _build_hysteria2(self, remark: str, address: str, inbound: SubscriptionInboundData, settings: dict) -> dict:
-        """Build Hysteria2 (native sing-box core) node for Clash Meta"""
-        node = {
-            "name": remark,
-            "type": "hysteria2",
-            "server": address,
-            "port": inbound.port,
-            "password": settings["password"],
-        }
-
-        obfs_password, quic_params = self._get_hysteria_data_from_finalmask(inbound.finalmask)
-        if obfs_password:
-            node["obfs"] = "salamander"
-            node["obfs-password"] = obfs_password
-
-        hop_ports = (quic_params.get("udpHop") or {}).get("ports")
-        if hop_ports:
-            node["ports"] = hop_ports
-
-        up_mbps = self._hysteria_mbps(quic_params.get("brutalUp"))
-        if up_mbps:
-            node["up"] = f"{up_mbps} Mbps"
-        down_mbps = self._hysteria_mbps(quic_params.get("brutalDown"))
-        if down_mbps:
-            node["down"] = f"{down_mbps} Mbps"
-
-        self._apply_tls(node, inbound.tls_config, "hysteria2")
         self._apply_mux(node, inbound.mux_settings)
 
         return self._normalize_and_remove_none_values(node)

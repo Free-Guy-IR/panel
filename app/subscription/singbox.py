@@ -48,7 +48,6 @@ class SingBoxConfiguration(BaseSubscription):
             "trojan": self._build_trojan,
             "shadowsocks": self._build_shadowsocks,
             "hysteria": self._build_hysteria,
-            "hysteria2": self._build_hysteria2,
             "wireguard": self._build_wireguard,
         }
 
@@ -377,36 +376,6 @@ class SingBoxConfiguration(BaseSubscription):
         if inbound.tls_config.tls in ("tls", "reality"):
             config["tls"] = self._apply_tls(inbound.tls_config, inbound.fragment_settings)
 
-        return self._normalize_and_remove_none_values(config)
-
-    def _build_hysteria2(self, remark: str, address: str, inbound: SubscriptionInboundData, settings: dict) -> dict:
-        """Build Hysteria2 (native sing-box core) outbound"""
-        config = {
-            "type": "hysteria2",
-            "tag": remark,
-            "server": address,
-            "server_port": self._select_port(inbound.port),
-            "password": settings["password"],
-        }
-        obfs_password, quic_params = self._get_hysteria_data_from_finalmask(inbound.finalmask)
-        if obfs_password:
-            config["obfs"] = {"type": "salamander", "password": obfs_password}
-        udp_hop = quic_params.get("udpHop") or {}
-        hop_ports = udp_hop.get("ports")
-        if hop_ports:
-            # sing-box server_ports wants START:END (colon); finalmask stores START-END (dash)
-            config["server_ports"] = [str(hop_ports).replace("-", ":")]
-        hop_iv = udp_hop.get("hopInterval") or udp_hop.get("interval")
-        if hop_iv:
-            config["hop_interval"] = f"{str(hop_iv).rstrip('s')}s"
-        up_mbps = self._hysteria_mbps(quic_params.get("brutalUp"))
-        if up_mbps:
-            config["up_mbps"] = up_mbps
-        down_mbps = self._hysteria_mbps(quic_params.get("brutalDown"))
-        if down_mbps:
-            config["down_mbps"] = down_mbps
-        if inbound.tls_config.tls in ("tls", "reality"):
-            config["tls"] = self._apply_tls(inbound.tls_config, inbound.fragment_settings)
         return self._normalize_and_remove_none_values(config)
 
     def _build_wireguard(
