@@ -31,8 +31,10 @@ PENDING_ROUNDS = 20
 RECONCILE_INTERVAL_SECONDS = 300.0
 HEAL_SPACING_SECONDS = 10.0
 SET_USER_SPEEDS_TIMEOUT_SECONDS = 30
+SET_USER_SPEEDS_DEADLINE_SECONDS = 45.0
+HEALTH_TIMEOUT_SECONDS = 10.0
+CANCEL_GRACE_SECONDS = 10.0
 RECONCILE_CONCURRENCY = 5
-NODE_RECONCILE_TIMEOUT_SECONDS = 45.0
 RECORD_CHUNK = 500
 BUILD_OFF_LOOP_ENTRIES = 2000
 NO_BRIDGE_SUPPORT = "this panel's node bridge cannot send speed caps yet"
@@ -189,7 +191,11 @@ async def send_set_user_speeds(
     build = partial(set_user_speeds_request, entries, replace_all=replace_all, snapshot_revision=snapshot_revision)
     request = await asyncio.to_thread(build) if len(entries) > BUILD_OFF_LOOP_ENTRIES else build()
     try:
-        response = await method(request, timeout=SET_USER_SPEEDS_TIMEOUT_SECONDS)
+        response = await asyncio.wait_for(
+            method(request, timeout=SET_USER_SPEEDS_TIMEOUT_SECONDS), SET_USER_SPEEDS_DEADLINE_SECONDS
+        )
+    except TimeoutError as exc:
+        raise NodeAPIError(-1, f"SetUserSpeeds did not finish within {SET_USER_SPEEDS_DEADLINE_SECONDS:g}s") from exc
     except NodeAPIError as exc:
         if exc.code in UNSUPPORTED_CODES:
             raise SpeedCapUnsupported(NODE_UNSUPPORTED) from exc
@@ -214,7 +220,7 @@ def _failure(node_id: int, exc: BaseException) -> str:
 
 async def _healthy(pg_node) -> bool:
     try:
-        return await pg_node.get_health() == Health.HEALTHY
+        return await asyncio.wait_for(pg_node.get_health(), HEALTH_TIMEOUT_SECONDS) == Health.HEALTHY
     except Exception:
         return False
 
@@ -445,12 +451,29 @@ def schedule_push(entries: Sequence[SpeedEntry]) -> None:
     task.add_done_callback(_state.pushes.discard)
 
 
+async def _cancel_between_database_steps(running: list[asyncio.Task]) -> None:
+    if not running:
+        return
+    database = _state.database
+    try:
+        await asyncio.wait_for(database.acquire(), CANCEL_GRACE_SECONDS)
+        held = True
+    except TimeoutError:
+        held = False
+        logger.warning(
+            f"a speed-cap database step was still running after {CANCEL_GRACE_SECONDS:g}s and is cancelled inside it"
+        )
+    try:
+        for task in running:
+            task.cancel()
+    finally:
+        if held:
+            database.release()
+    await asyncio.gather(*running, return_exceptions=True)
+
+
 async def cancel_pushes() -> None:
-    running = list(_state.pushes)
-    for task in running:
-        task.cancel()
-    if running:
-        await asyncio.gather(*running, return_exceptions=True)
+    await _cancel_between_database_steps([task for task in _state.pushes if not task.done()])
 
 
 async def _pending(node_id: int) -> list[SpeedEntry]:
@@ -480,15 +503,10 @@ async def _reconcile_node(node_id: int, pg_node) -> None:
                 return
 
 
-async def _reconcile_within_deadline(node_id: int, pg_node, slots: asyncio.Semaphore) -> None:
+async def _reconcile_in_slot(node_id: int, pg_node, slots: asyncio.Semaphore) -> None:
     async with slots:
         try:
-            await asyncio.wait_for(_reconcile_node(node_id, pg_node), NODE_RECONCILE_TIMEOUT_SECONDS)
-        except TimeoutError:
-            logger.warning(
-                f"speed caps for node {node_id} were not reconciled within {NODE_RECONCILE_TIMEOUT_SECONDS:g}s "
-                "and are retried next round"
-            )
+            await _reconcile_node(node_id, pg_node)
         except Exception as exc:
             logger.warning(f"speed caps for node {node_id} were not reconciled this round: {exc}")
 
@@ -498,7 +516,7 @@ def _start_reconcile(node_id: int, pg_node) -> asyncio.Task:
     task = bound.reconciles.get(node_id)
     if task is None or task.done():
         task = bound.reconciles[node_id] = asyncio.create_task(
-            _reconcile_within_deadline(node_id, pg_node, bound.slots), name=f"speed-reconcile-{node_id}"
+            _reconcile_in_slot(node_id, pg_node, bound.slots), name=f"speed-reconcile-{node_id}"
         )
         task.add_done_callback(lambda done: bound.forget_reconcile(node_id, done))
     return task
@@ -512,8 +530,4 @@ async def run_speed_reconcile(wait: float | None = None) -> None:
 
 
 async def cancel_reconciles() -> None:
-    running = [task for task in _state.here().reconciles.values() if not task.done()]
-    for task in running:
-        task.cancel()
-    if running:
-        await asyncio.gather(*running, return_exceptions=True)
+    await _cancel_between_database_steps([task for task in _state.here().reconciles.values() if not task.done()])
