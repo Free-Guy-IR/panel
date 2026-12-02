@@ -98,7 +98,6 @@ def test_each_node_names_the_cores_that_carry_a_capped_user_without_a_cap(access
         (CoreType.openvpn, "openvpn"),
         (CoreType.l2tp, "l2tp"),
         (CoreType.mtproto, "mtproto"),
-        (CoreType.singbox, "sing-box"),
     ],
 )
 def test_a_core_of_another_kind_is_named_only_when_it_carries_the_user(core_type, name):
@@ -106,6 +105,11 @@ def test_a_core_of_another_kind_is_named_only_when_it_carries_the_user(core_type
 
     assert speed_crud._uncapped([reach], {"mine"}) == [name]
     assert speed_crud._uncapped([reach], {"elsewhere"}) == []
+
+
+def test_sing_box_is_no_longer_named_as_a_backend():
+    assert CoreType.singbox not in speed_crud.CORE_NAMES
+    assert "sing-box" not in speed_crud.CORE_NAMES.values()
 
 
 def test_only_the_wireguard_inbounds_of_an_xray_core_are_named():

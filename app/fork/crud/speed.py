@@ -39,7 +39,6 @@ NODE_NOT_CONNECTED = "the node is not connected"
 MAIN_CORE_CANNOT_CAP = "the node's main core is {name}, which cannot enforce speed caps"
 DEFAULT_CORE_ID = 1
 CORE_NAMES = {
-    CoreType.singbox: "sing-box",
     CoreType.wg: "wireguard",
     CoreType.openvpn: "openvpn",
     CoreType.l2tp: "l2tp",

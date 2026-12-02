@@ -244,7 +244,7 @@
     "speedLevels": {
       "title": "Speed levels",
       "description": "Named speed caps. Put a user on a level to cap that user's download, and upload when the level sets it, on every node.",
-      "coverage": "Caps apply to connections served by Xray cores (VLESS, VMess, Trojan and Shadowsocks). Connections through sing-box (Hysteria2 included), WireGuard, OpenVPN, L2TP and MTProto are not capped.",
+      "coverage": "Caps apply to connections served by Xray cores (VLESS, VMess, Trojan and Shadowsocks). Connections through WireGuard, OpenVPN, L2TP and MTProto are not capped.",
       "perNodeNote": "Each node enforces the cap on its own, so a user connected to two nodes at once can reach up to twice the cap.",
       "count": "{{used}} of {{max}} levels",
       "create": "New level",

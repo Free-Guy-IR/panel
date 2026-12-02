@@ -44,8 +44,8 @@ const mixed = [
     node_id: 3,
     node_name: 'tr-3',
     state: 'not_supported',
-    reason: "the node's main core is sing-box, which cannot enforce speed caps",
-    uncapped_backends: ['sing-box'],
+    reason: "the node's main core is openvpn, which cannot enforce speed caps",
+    uncapped_backends: ['openvpn'],
   }),
 ]
 
@@ -59,19 +59,19 @@ describe('per-node cap status', () => {
     expect(html).toContain('Not applied')
     expect(html).toContain('Not supported')
     expect(html).toContain('The node is not connected')
-    expect(html).toContain('sing-box')
+    expect(html).toContain('openvpn')
   })
 
   it('warns plainly which cores a cap does not reach', async () => {
     const html = await render('en', mixed)
     expect(html).toContain('Caps are not enforced on these cores')
-    expect(html).toContain('sing-box, wireguard')
+    expect(html).toContain('openvpn, wireguard')
   })
 
   it('warns in Persian with the wording the owner asked for', async () => {
     const html = await render('fa', mixed)
     expect(html).toContain('روی این هسته‌ها سقف اعمال نمی‌شود')
-    expect(html).toContain('sing-box, wireguard')
+    expect(html).toContain('openvpn, wireguard')
     expect(html).toContain('اعمال شده')
     expect(html).toContain('اعمال نشده')
     expect(html).toContain('پشتیبانی نمی‌شود')

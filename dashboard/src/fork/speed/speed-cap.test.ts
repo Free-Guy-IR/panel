@@ -185,8 +185,8 @@ describe('per-node state', () => {
 
   it('collects the uncapped backends of every node once, sorted', () => {
     expect(
-      uncappedBackends([node({ uncapped_backends: ['wireguard', 'sing-box'] }), node({ node_id: 2, uncapped_backends: ['sing-box', 'l2tp'] }), node({ node_id: 3, uncapped_backends: [] })]),
-    ).toEqual(['l2tp', 'sing-box', 'wireguard'])
+      uncappedBackends([node({ uncapped_backends: ['wireguard', 'openvpn'] }), node({ node_id: 2, uncapped_backends: ['openvpn', 'l2tp'] }), node({ node_id: 3, uncapped_backends: [] })]),
+    ).toEqual(['l2tp', 'openvpn', 'wireguard'])
     expect(uncappedBackends([node({})])).toEqual([])
     expect(uncappedBackends([])).toEqual([])
   })
@@ -197,7 +197,7 @@ describe('per-node state', () => {
     expect(visibleTone(node({ state: 'applied' }))).toBe('applied')
     expect(needsPolling({ username: 'u', level: null, down_mbps: null, up_mbps: null, cap_revision: null, per_node: [hidden] })).toBe(false)
     expect(capCounts([hidden, node({ state: 'applied' })])).toEqual({ applied: 1, not_applied: 0, not_supported: 0 })
-    expect(uncappedBackends([hidden, node({ uncapped_backends: ['sing-box'] })])).toEqual(['sing-box'])
+    expect(uncappedBackends([hidden, node({ uncapped_backends: ['openvpn'] })])).toEqual(['openvpn'])
   })
 
   it('keeps polling only while some node has not applied the cap', () => {
@@ -214,9 +214,9 @@ describe('localizeReason', () => {
     expect(localizeReason('the node is not connected')).toEqual({ key: 'settings.speedLevels.reason.nodeNotConnected' })
     expect(localizeReason('the node has not confirmed this cap yet')).toEqual({ key: 'settings.speedLevels.reason.notConfirmed' })
     expect(localizeReason('the cap removal has not reached this node yet')).toEqual({ key: 'settings.speedLevels.reason.removalPending' })
-    expect(localizeReason("the node's main core is sing-box, which cannot enforce speed caps")).toEqual({
+    expect(localizeReason("the node's main core is openvpn, which cannot enforce speed caps")).toEqual({
       key: 'settings.speedLevels.reason.mainCore',
-      core: 'sing-box',
+      core: 'openvpn',
     })
   })
 
