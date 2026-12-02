@@ -81,7 +81,20 @@ SPEED_CAP_ENDPOINTS = frozenset(
     }
 )
 
-EXPECTED_FORK_ENDPOINTS = CONNECTION_LIMIT_ENDPOINTS | NON_CONNECTION_LIMIT_FORK_ENDPOINTS | SPEED_CAP_ENDPOINTS
+SPEED_RULE_ENDPOINTS = frozenset(
+    {
+        ("/api/fork/speed-rules", "GET"),
+        ("/api/fork/speed-rules", "POST"),
+        ("/api/fork/speed-rules/{rule_id}", "GET"),
+        ("/api/fork/speed-rules/{rule_id}", "PUT"),
+        ("/api/fork/speed-rules/{rule_id}", "DELETE"),
+        ("/api/fork/speed-rules/{rule_id}/absorb", "POST"),
+    }
+)
+
+EXPECTED_FORK_ENDPOINTS = (
+    CONNECTION_LIMIT_ENDPOINTS | NON_CONNECTION_LIMIT_FORK_ENDPOINTS | SPEED_CAP_ENDPOINTS | SPEED_RULE_ENDPOINTS
+)
 
 AUTHENTICATION_DEPENDENCIES = frozenset(
     {
