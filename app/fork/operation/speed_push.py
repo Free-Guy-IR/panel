@@ -259,7 +259,9 @@ async def _record(node_id: int, outcomes: list[Outcome]) -> None:
             async with _state.database:
                 await run_in_retried_transaction(partial(_record_chunk, node_id, chunk))
         except Exception as exc:
-            logger.warning(f"speed caps for node {node_id} were sent but their state was not recorded: {exc}")
+            logger.warning(
+                f"speed caps for node {node_id} were sent but their state was not recorded: {describe_error(exc)}"
+            )
             return
         await asyncio.sleep(0)
 
@@ -407,7 +409,9 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
             await speed_crud.forget_covered_removals(db, node_id, snapshot_revision)
             await db.commit()
     except Exception as exc:
-        logger.warning(f"node {node_id} took the speed-cap snapshot but its covered removals stay listed: {exc}")
+        logger.warning(
+            f"node {node_id} took the speed-cap snapshot but its covered removals stay listed: {describe_error(exc)}"
+        )
     return DeliveryResult.accepted
 
 
@@ -433,14 +437,16 @@ async def push_entries(entries: Sequence[SpeedEntry]) -> None:
     )
     for (node_id, _), result in zip(nodes, results, strict=True):
         if isinstance(result, BaseException):
-            logger.warning(f"speed caps were not pushed to node {node_id} and wait for the reconcile job: {result}")
+            logger.warning(
+                f"speed caps were not pushed to node {node_id} and wait for the reconcile job: {describe_error(result)}"
+            )
 
 
 async def _push_quietly(entries: list[SpeedEntry]) -> None:
     try:
         await push_entries(entries)
     except Exception as exc:
-        logger.warning(f"speed caps wait for the reconcile job after a failed push: {exc}")
+        logger.warning(f"speed caps wait for the reconcile job after a failed push: {describe_error(exc)}")
 
 
 def schedule_push(entries: Sequence[SpeedEntry]) -> None:
@@ -508,7 +514,7 @@ async def _reconcile_in_slot(node_id: int, pg_node, slots: asyncio.Semaphore) ->
         try:
             await _reconcile_node(node_id, pg_node)
         except Exception as exc:
-            logger.warning(f"speed caps for node {node_id} were not reconciled this round: {exc}")
+            logger.warning(f"speed caps for node {node_id} were not reconciled this round: {describe_error(exc)}")
 
 
 def _start_reconcile(node_id: int, pg_node) -> asyncio.Task:
