@@ -11,6 +11,14 @@ from app.fork.models.speed import (
     UserSpeedAssignment,
     user_speed_nodes,
 )
+from app.fork.models.speed_rules import (
+    SpeedFanout,
+    SpeedRule,
+    SpeedRuleMember,
+    UserSpeedGroupCap,
+    speed_rule_groups,
+    speed_rule_nodes,
+)
 
 __all__ = [
     "ConnectionRestriction",
@@ -23,11 +31,17 @@ __all__ = [
     "PerNodeCapStatus",
     "ProxySecretClaim",
     "SpeedCommitCounter",
+    "SpeedFanout",
     "SpeedLevel",
+    "SpeedRule",
+    "SpeedRuleMember",
     "UserConnectionLimit",
     "UserConnectionState",
     "UserSpeedAssignment",
+    "UserSpeedGroupCap",
     "node_additional_cores_association",
+    "speed_rule_groups",
+    "speed_rule_nodes",
     "user_speed_nodes",
 ]
 

@@ -94,6 +94,23 @@ REVISION_OBJECTS = (
             ("fork_node_cap_status", "ix_fork_node_cap_status_user_id", ("user_id",)),
         ),
     ),
+    (
+        "77aa5fcc3d67",
+        (
+            "fork_speed_rule",
+            "fork_speed_rule_group",
+            "fork_speed_rule_node",
+            "fork_speed_rule_member",
+            "fork_user_speed_group_cap",
+            "fork_speed_fanout",
+        ),
+        (
+            ("fork_speed_rule", "ix_fork_speed_rule_level_id", ("level_id",)),
+            ("fork_speed_rule_group", "ix_fork_speed_rule_group_group_id", ("group_id",)),
+            ("fork_speed_rule_node", "ix_fork_speed_rule_node_node_id", ("node_id",)),
+            ("fork_speed_rule_member", "ix_fork_speed_rule_member_rule_id_user_id", ("rule_id", "user_id")),
+        ),
+    ),
 )
 REVISION_COLUMNS = (
     ("f0420da90ff1", (("settings", "cleanup"),)),
@@ -588,6 +605,9 @@ SPEED_REVISION_SOURCES = (
     ("fork_user_speed_assignment", "cap_revision"),
     ("fork_node_cap_status", "revision"),
     ("fork_node_cap_status", "confirmed_revision"),
+    ("fork_user_speed_group_cap", "cap_revision"),
+    ("fork_speed_rule", "state_revision"),
+    ("fork_speed_fanout", "revision"),
 )
 
 
@@ -604,10 +624,15 @@ def _seed_speed_counter(connection: Connection, table, module) -> None:
     connection.execute(table.insert(), [seed])
 
 
+def _seed_speed_fanout(connection: Connection, table, module) -> None:
+    connection.execute(table.insert(), [module.fanout_row()])
+
+
 TABLE_REFILLS = {
     "named_locks": _seed_named_locks,
     "proxy_secret_claims": _backfill_proxy_secret_claims,
     "fork_speed_commit_counter": _seed_speed_counter,
+    "fork_speed_fanout": _seed_speed_fanout,
 }
 TABLE_SERVER_DEFAULTS = {"admin_passkeys": {"sign_count": "0", "name": "Passkey"}}
 

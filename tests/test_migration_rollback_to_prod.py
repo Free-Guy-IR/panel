@@ -37,8 +37,15 @@ RELEASE_ONLY_TABLES = {
     "fork_user_speed_node",
     "fork_node_cap_status",
     "fork_speed_commit_counter",
+    "fork_speed_rule",
+    "fork_speed_rule_group",
+    "fork_speed_rule_node",
+    "fork_speed_rule_member",
+    "fork_user_speed_group_cap",
+    "fork_speed_fanout",
 }
-RELEASE_HEAD = "491d5e850252"
+RELEASE_HEAD = "77aa5fcc3d67"
+SPEED_CAPS = "491d5e850252"
 SINGBOX_GUARD = "1b21856ee0ec"
 NODE_RETIREMENTS = "630e70c7172b"
 HOSTS_DELETE = "2d198a5a8068"
@@ -235,6 +242,8 @@ def test_every_path_that_removes_the_passkey_merge_is_guarded(tmp_path):
             downgrade(config, target)
         assert _versions(sync_url) == [RELEASE_HEAD]
     downgrade(config, "-1")
+    assert _versions(sync_url) == [SPEED_CAPS]
+    downgrade(config, "-1")
     assert _versions(sync_url) == [SINGBOX_GUARD]
     downgrade(config, "-1")
     assert _versions(sync_url) == [NODE_RETIREMENTS]
@@ -352,7 +361,7 @@ def test_the_dry_run_changes_nothing(tmp_path, capsys):
     printed = capsys.readouterr().out
     assert (
         "revisions to remove: 009f2a24cc7b, 0374ac83604b, 1a2b3c4d5e6f, 1b21856ee0ec, 2d198a5a8068, 2e045b99a67e, 491d5e850252, "
-        "630e70c7172b, 6698b9a695e3, 6d8eb8fba21b, 8158387867c9, 86f7c2a14d3e, 9a5c2e7f1b4d, a4d8c7e91b32, a8c2d491e705, "
+        "630e70c7172b, 6698b9a695e3, 6d8eb8fba21b, 77aa5fcc3d67, 8158387867c9, 86f7c2a14d3e, 9a5c2e7f1b4d, a4d8c7e91b32, a8c2d491e705, "
         "b176d23e434c, b4c7e8f1a2d3, b708c8d4fc31, b7e2c4d91f60, b849540d85bb, bfd88026565b, c8d2e4f6a1b3, d73f8a2c4e91, e5a7c3f9b214, "
         "e79833e2a0b2, e9a7edd9de06, f0420da90ff1, f7c63e209a37, fd192e9628a5, fd33c6013baa\n"
     ) in printed
@@ -496,7 +505,7 @@ def test_the_official_dry_run_lists_every_revision_the_rollback_removes(tmp_path
     assert _versions(sync_url) == heads_before
     assert (
         "revisions to remove: 009f2a24cc7b, 0374ac83604b, 1a2b3c4d5e6f, 1b21856ee0ec, 2d198a5a8068, 2e045b99a67e, 491d5e850252, "
-        "630e70c7172b, 6698b9a695e3, 6d8eb8fba21b, 8158387867c9, 86f7c2a14d3e, 9a5c2e7f1b4d, a4d8c7e91b32, a8c2d491e705, "
+        "630e70c7172b, 6698b9a695e3, 6d8eb8fba21b, 77aa5fcc3d67, 8158387867c9, 86f7c2a14d3e, 9a5c2e7f1b4d, a4d8c7e91b32, a8c2d491e705, "
         "b176d23e434c, b4c7e8f1a2d3, b708c8d4fc31, b7e2c4d91f60, b849540d85bb, bfd88026565b, c8d2e4f6a1b3, d73f8a2c4e91, e5a7c3f9b214, "
         "e5a9c3f1b7d2, e79833e2a0b2, e9a7edd9de06, f0420da90ff1, f7c63e209a37, fd192e9628a5, fd33c6013baa\n"
     ) in capsys.readouterr().out

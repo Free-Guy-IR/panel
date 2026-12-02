@@ -22,7 +22,8 @@ MERGE = "b708c8d4fc31"
 HOSTS_DELETE = "2d198a5a8068"
 NODE_RETIREMENTS = "630e70c7172b"
 SINGBOX_GUARD = "1b21856ee0ec"
-HEAD = "491d5e850252"
+SPEED_CAPS = "491d5e850252"
+HEAD = "77aa5fcc3d67"
 V551_MERGE = "2e045b99a67e"
 FORK_HEAD = "e79833e2a0b2"
 UPSTREAM_V551_TIP = "c8d2e4f6a1b3"
@@ -192,7 +193,8 @@ def test_the_graph_has_one_head_above_the_merge_of_the_fork_head_with_the_upstre
     script = ScriptDirectory.from_config(default_config())
 
     assert script.get_heads() == [HEAD]
-    assert script.get_revision(HEAD).down_revision == SINGBOX_GUARD
+    assert script.get_revision(HEAD).down_revision == SPEED_CAPS
+    assert script.get_revision(SPEED_CAPS).down_revision == SINGBOX_GUARD
     assert script.get_revision(SINGBOX_GUARD).down_revision == NODE_RETIREMENTS
     assert script.get_revision(NODE_RETIREMENTS).down_revision == HOSTS_DELETE
     assert script.get_revision(HOSTS_DELETE).down_revision == MERGE
@@ -249,9 +251,21 @@ def test_a_database_stamped_at_an_earlier_tip_gets_every_missing_revision(tmp_pa
 
         assert missing
         if stamp == UPSTREAM_TIP:
-            assert {FORK_HEAD, V551_MERGE, MERGE, HOSTS_DELETE, NODE_RETIREMENTS, SINGBOX_GUARD, HEAD} <= missing
+            assert {
+                FORK_HEAD,
+                V551_MERGE,
+                MERGE,
+                HOSTS_DELETE,
+                NODE_RETIREMENTS,
+                SINGBOX_GUARD,
+                SPEED_CAPS,
+                HEAD,
+            } <= missing
         else:
-            assert set(UPSTREAM_V560_CHAIN) | {MERGE, HOSTS_DELETE, NODE_RETIREMENTS, SINGBOX_GUARD, HEAD} == missing
+            assert (
+                set(UPSTREAM_V560_CHAIN) | {MERGE, HOSTS_DELETE, NODE_RETIREMENTS, SINGBOX_GUARD, SPEED_CAPS, HEAD}
+                == missing
+            )
         assert _versions(url) == [HEAD]
         assert _schema(url) == _schema(fresh)
 

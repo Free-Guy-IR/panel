@@ -91,6 +91,19 @@ def _schema(connection) -> dict:
     return described
 
 
+LATER_HOLDERS = ("DELETE FROM fork_speed_rule", "DELETE FROM fork_user_speed_group_cap")
+
+
+def _revisions_above(revision: str) -> list:
+    script = ScriptDirectory.from_config(_config("sqlite://"))
+    above = []
+    for later in script.iterate_revisions("heads", revision):
+        if later.revision == revision:
+            break
+        above.append(later.module)
+    return above
+
+
 def _mentions(item, names: tuple[str, ...]) -> bool:
     if isinstance(item, (list, tuple)):
         return any(_mentions(part, names) for part in item)
@@ -98,13 +111,14 @@ def _mentions(item, names: tuple[str, ...]) -> bool:
     return getattr(item, "name", None) in names or getattr(table, "name", None) in names or item in names
 
 
-def test_the_migration_is_the_single_head_right_after_the_singbox_guard_on_the_previous_head():
+def test_the_migration_sits_right_after_the_singbox_guard_on_the_line_of_the_single_head():
     module = _migration()
     script = ScriptDirectory.from_config(_config("sqlite://"))
 
     assert module.down_revision == SINGBOX_GUARD
     assert script.get_revision(SINGBOX_GUARD).down_revision == PREVIOUS_HEAD
-    assert script.get_heads() == [module.revision]
+    assert len(script.get_heads()) == 1
+    assert module.revision in {revision.revision for revision in script.iterate_revisions("heads", "base")}
 
 
 def test_upgrade_then_downgrade_leaves_a_migrated_sqlite_schema_identical(tmp_path):
@@ -172,7 +186,7 @@ def test_the_downgrade_refuses_while_a_node_may_still_enforce_a_cap(tmp_path, he
     config = _config(url)
     engine = create_engine(url)
     try:
-        _migrate(engine, config, upgrade, "head")
+        _migrate(engine, config, upgrade, _migration().revision)
         with engine.begin() as connection:
             for statement in held:
                 connection.execute(text(statement))
@@ -200,17 +214,25 @@ async def test_down_and_up_inside_one_postgresql_transaction_leave_the_schema_id
     if make_url(database_settings.url).get_backend_name() != "postgresql":
         pytest.skip("only PostgreSQL can roll back DDL, so only there can the shared database be rehearsed in place")
     module = _migration()
+    above = _revisions_above(module.revision)
     engine = create_async_engine(database_settings.url, poolclass=NullPool)
 
     def rehearse(connection):
         before = _schema(connection)
+        for statement in LATER_HOLDERS:
+            connection.execute(text(statement))
         connection.execute(text("DELETE FROM fork_node_cap_status"))
         connection.execute(text("DELETE FROM fork_user_speed_assignment"))
         with Operations.context(MigrationContext.configure(connection, opts={"fn": lambda _heads, _context: []})):
+            for later in above:
+                later.downgrade()
+            later_tables = set(_schema(connection))
             module.downgrade()
             without = _schema(connection)
             module.upgrade()
-        return before, without, _schema(connection)
+            for later in reversed(above):
+                later.upgrade()
+        return before, {table: shape for table, shape in without.items() if table in later_tables}, _schema(connection)
 
     try:
         async with engine.connect() as connection:
@@ -224,5 +246,5 @@ async def test_down_and_up_inside_one_postgresql_transaction_leave_the_schema_id
 
     assert set(SPEED_TABLES) <= set(before)
     assert not set(SPEED_TABLES) & set(without)
-    assert without == {table: shape for table, shape in before.items() if table not in SPEED_TABLES}
+    assert without == {table: shape for table, shape in before.items() if table in without}
     assert after == before

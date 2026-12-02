@@ -20,10 +20,12 @@ from app.db.models import (
     UserSubscriptionUpdate,
     UserUsageResetLogs,
 )
+from app.fork.crud.node_removals import FORK_USER_CLEANUP_MODELS
 from app.fork.models.connection import ConnectionRestriction, UserConnectionLimit, UserConnectionState
 from app.fork.models.pending_user_resync import PendingUserResync
 from app.fork.models.proxy_secret_claim import ProxySecretClaim
 from app.fork.models.speed import PerNodeCapStatus, SpeedLevel, UserSpeedAssignment
+from app.fork.models.speed_rules import SpeedRule, SpeedRuleMember, UserSpeedGroupCap
 from app.jobs.record_usages import build_node_user_usage_upsert
 
 CASCADED_MODELS = (
@@ -41,6 +43,7 @@ CASCADED_MODELS = (
     UserSpeedAssignment,
     PerNodeCapStatus,
 )
+FORK_CLEANED_MODELS = (SpeedRuleMember, UserSpeedGroupCap)
 USAGE_HOUR = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -85,6 +88,9 @@ async def _user_with_every_dependent(db, username: str) -> User:
     )
     db.add_all([user, level, node])
     await db.flush()
+    rule = SpeedRule(name=f"rule-{username}", level_id=level.id, active=True, state_revision=1)
+    db.add(rule)
+    await db.flush()
     db.add_all(
         [
             NodeUserUsage(created_at=USAGE_HOUR, user_id=user.id, node_id=None, used_traffic=10),
@@ -101,6 +107,8 @@ async def _user_with_every_dependent(db, username: str) -> User:
             UserSpeedAssignment(user_id=user.id, level_id=level.id, cap_revision=1),
             PerNodeCapStatus(node_id=node.id, user_id=user.id, state="applied", revision=1),
             ProxySecretClaim(kind="vless", digest="d" * 64, user_id=user.id, claimed_at=USAGE_HOUR),
+            SpeedRuleMember(user_id=user.id, rule_id=rule.id),
+            UserSpeedGroupCap(user_id=user.id, cap_revision=2),
         ]
     )
     await db.commit()
@@ -109,7 +117,7 @@ async def _user_with_every_dependent(db, username: str) -> User:
 
 async def _rows_owned_by(db, user_id: int) -> dict[str, int]:
     counts = {}
-    for model in (*CASCADED_MODELS, ProxySecretClaim):
+    for model in (*CASCADED_MODELS, *FORK_CLEANED_MODELS, ProxySecretClaim):
         counts[model.__tablename__] = await db.scalar(
             select(func.count()).select_from(model).where(model.user_id == user_id)
         )
@@ -118,6 +126,8 @@ async def _rows_owned_by(db, user_id: int) -> dict[str, int]:
 
 def test_every_cascaded_user_table_is_cleaned_on_sqlite():
     assert set(_USER_DEPENDENT_MODELS) == set(CASCADED_MODELS)
+    assert set(FORK_USER_CLEANUP_MODELS) == set(FORK_CLEANED_MODELS)
+    assert not set(_USER_DEPENDENT_MODELS) & set(FORK_USER_CLEANUP_MODELS)
     cascaded = set()
     for table in base.Base.metadata.sorted_tables:
         for fk in table.foreign_keys:
@@ -127,7 +137,7 @@ def test_every_cascaded_user_table_is_cleaned_on_sqlite():
                 and table.name != "users_groups_association"
             ):
                 cascaded.add(table.name)
-    assert cascaded == {model.__tablename__ for model in CASCADED_MODELS}
+    assert cascaded == {model.__tablename__ for model in (*CASCADED_MODELS, *FORK_CLEANED_MODELS)}
 
 
 @pytest.mark.asyncio
@@ -149,7 +159,7 @@ async def test_reused_user_id_inherits_no_fork_or_upstream_rows(sqlite_db, bulk)
     await sqlite_db.commit()
     assert reused.id == user_id
     assert await _rows_owned_by(sqlite_db, reused.id) == {
-        model.__tablename__: 0 for model in (*CASCADED_MODELS, ProxySecretClaim)
+        model.__tablename__: 0 for model in (*CASCADED_MODELS, *FORK_CLEANED_MODELS, ProxySecretClaim)
     }
     claim = await sqlite_db.scalar(select(ProxySecretClaim).where(ProxySecretClaim.digest == "d" * 64))
     assert claim is not None

@@ -10,9 +10,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import User
 from app.fork.models.pending_node_removal import PendingNodeRemoval
+from app.fork.models.speed_rules import SpeedRuleMember, UserSpeedGroupCap
 from app.fork.proxy_secrets.locks import MYSQL_FAMILY
 
 REMOVAL_CHUNK = 1000
+FORK_USER_CLEANUP_MODELS = (SpeedRuleMember, UserSpeedGroupCap)
 
 Removal = tuple[int, str]
 
@@ -37,10 +39,17 @@ def _upsert(dialect_name: str, rows: list[dict]):
     )
 
 
+async def _forget_fork_user_rows(db: AsyncSession, user_ids: Sequence[int]) -> None:
+    for model in FORK_USER_CLEANUP_MODELS:
+        for chunk in _chunks(user_ids):
+            await db.execute(delete(model).where(model.user_id.in_(chunk)))
+
+
 async def mark_node_removals(db: AsyncSession, user_ids: Iterable[int]) -> None:
     ordered = sorted(set(user_ids))
     if not ordered:
         return
+    await _forget_fork_user_rows(db, ordered)
     token = uuid4().hex
     requested_at = datetime.now(UTC)
     dialect_name = db.get_bind().dialect.name

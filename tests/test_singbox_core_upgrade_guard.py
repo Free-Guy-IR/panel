@@ -9,6 +9,7 @@ from tests.test_hosts_delete_permission_migration import _quiet, _scratch_databa
 BEFORE = "630e70c7172b"
 GUARD = "1b21856ee0ec"
 SPEED_CAPS = "491d5e850252"
+GROUP_SPEED_RULES = "77aa5fcc3d67"
 SPEED_TABLES = {
     "fork_speed_level",
     "fork_user_speed_assignment",
@@ -67,9 +68,10 @@ def _singbox_cores(url: str) -> list[tuple[int, str]]:
         engine.dispose()
 
 
-def test_the_guard_sits_on_the_node_retirements_and_is_the_parent_of_the_single_speed_caps_head():
+def test_the_guard_sits_on_the_node_retirements_and_is_the_parent_of_the_speed_caps_revision():
     script = ScriptDirectory.from_config(default_config())
-    assert script.get_heads() == [SPEED_CAPS]
+    assert script.get_heads() == [GROUP_SPEED_RULES]
+    assert script.get_revision(GROUP_SPEED_RULES).down_revision == SPEED_CAPS
     assert script.get_revision(SPEED_CAPS).down_revision == GUARD
     assert script.get_revision(GUARD).down_revision == BEFORE
 
