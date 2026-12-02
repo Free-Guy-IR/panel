@@ -71,10 +71,14 @@ def test_a_backoff_keeps_precedence_over_the_marker(monkeypatch):
 
 
 async def test_the_marker_only_grows():
-    before = await _marker()
-    await raise_marker(before + 10)
-    await raise_marker(before + 5)
-    assert await _marker() == before + 10
+    async with TestSession() as db:
+        await speed_crud.lock_commit_counter(db)
+        older = await speed_crud.next_commit_revision(db)
+        newer = await speed_crud.next_commit_revision(db)
+        await db.commit()
+    await raise_marker(newer)
+    await raise_marker(older)
+    assert await _marker() == newer
 
 
 async def test_a_fanned_out_change_reaches_every_node_as_one_snapshot_and_no_per_user_diff(ruled):

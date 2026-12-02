@@ -11,6 +11,7 @@ from app.db.base import Base
 from app.db.models import Node, User
 from app.fork.crud import speed as speed_crud
 from app.fork.models.speed import PerNodeCapStatus, SpeedCommitCounter, UserSpeedAssignment
+from app.fork.models.speed_rules import FANOUT_ROW_ID, SpeedFanout
 from app.fork.operation import speed_push
 from app.fork.operation.node_connect_generation import bump_connect_generation
 from app.node import node_manager
@@ -62,6 +63,9 @@ class Fleet:
 async def fleet(monkeypatch):
     use_contract_messages(monkeypatch)
     monkeypatch.setattr(speed_push, "_state", speed_push.DeliveryState())
+    async with TestSession() as db:
+        await db.execute(update(SpeedFanout).where(SpeedFanout.id == FANOUT_ROW_ID).values(revision=0))
+        await db.commit()
     holder = Fleet(monkeypatch)
     monkeypatch.setattr(speed_push, "utcnow", lambda: holder.clock)
     monkeypatch.setattr(speed_push, "monotonic", lambda: 1_000_000.0 + holder.ticks)
