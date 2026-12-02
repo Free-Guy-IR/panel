@@ -56,10 +56,20 @@ the feature needs it, with the retention stated in the spec and purged automatic
 
 ### VII. Independent Review and Record
 
-No change is done until three reviewers approve it independently and unanimously; partial
-approval is reported as partial. Every work step is written to the knowledge graph as it
-happens. Commits carry the fork identity only, with no assistant attribution, and every push is
-followed by a CI verification for that exact commit.
+No change grades itself. For Tier A work (shared state, sync, billing, auth, production
+configuration shared with paying users, anything sent upstream) a fresh agent that wrote none of
+the code re-runs every RED test on the final head, interleaving tests cover the concurrent
+writers that can overlap, and fresh agents review the final diff adversarially for at most two
+rounds; findings below medium are closed on the feature's closure list as fixed, refuted or
+accepted. The blocking three-reviewer push gate is waived for this repository (owner decision,
+2026-11-04): pushes go through the pre-push guard with the audited `ALLOW_UNREVIEWED_PUSH=1`,
+never `--no-verify`. The out-of-band reviewers are Jev and Astra (owner decision, 2026-11-29);
+their verdicts are advisory, every finding they raise is answered with a fix and its test or a
+refutation with evidence, and partial approval is reported as partial. The secret scan of the
+outgoing diff, the tests and CI stay mandatory: every push is followed by a CI verification for
+that exact commit, and red or unverified CI is unfinished work. Every work step is written to the
+knowledge graph as it happens. Commits carry the fork identity only, with no assistant
+attribution.
 
 ## Operational Constraints
 
@@ -76,8 +86,8 @@ constitution → specify → clarify → plan → tasks → analyze → implemen
 operator has delegated are resolved with the documented default and recorded in the spec.
 Implementation is decomposed into parallel, non-overlapping owners (backend, dashboard,
 verification) and every batch includes an independent verifier. A feature is complete when it is
-proven on the test server with real proxied traffic, the reviewers approve, and the knowledge
-graph holds the full record.
+proven on the test server with real proxied traffic, the review gates of principle VII are closed,
+CI is green for the delivered commit, and the knowledge graph holds the full record.
 
 ## Governance
 
@@ -88,4 +98,10 @@ principle and how the design satisfies it; a violation MUST be justified in writ
 Complexity Tracking table or the plan is not accepted. Reviewers verify compliance against this
 file.
 
-**Version**: 1.0.0 | **Ratified**: 2026-09-15 | **Last Amended**: 2026-09-15
+Amendment record:
+
+- 1.1.0 (2026-12-02): principle VII and the completion rule follow the owner's decisions of
+  2026-11-04 (the blocking three-reviewer gate is waived for PasarGuard) and 2026-11-29 (the
+  advisory reviewers are Jev and Astra); the secret scan, the tests and CI stay mandatory.
+
+**Version**: 1.1.0 | **Ratified**: 2026-09-15 | **Last Amended**: 2026-12-02
