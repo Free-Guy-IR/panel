@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -10,6 +10,7 @@ Mbps = Annotated[int, Field(strict=True, ge=1, le=MAX_LEVEL_MBPS)]
 NodeId = Annotated[int, Field(strict=True, ge=1)]
 InboundTag = Annotated[str, StringConstraints(min_length=1, max_length=256)]
 MAX_SCOPE_ITEMS = 1000
+SpeedSource = Literal["personal", "group", "none"]
 
 
 class SpeedLevelPayload(BaseModel):
@@ -26,6 +27,7 @@ class SpeedLevelResponse(BaseModel):
     down_mbps: int
     up_mbps: int | None
     users_using: int
+    rules_using: int
     created_at: datetime
     updated_at: datetime
 
@@ -59,6 +61,12 @@ class SpeedLevelRef(BaseModel):
     name: str
 
 
+class EffectiveCapResponse(BaseModel):
+    down_mbps: int
+    up_mbps: int | None
+    inbound_tags: list[str]
+
+
 class NodeCapStateResponse(BaseModel):
     node_id: int
     node_name: str | None
@@ -66,6 +74,18 @@ class NodeCapStateResponse(BaseModel):
     reason: str | None
     confirmed_at: datetime | None
     uncapped_backends: list[str] | None
+    effective: EffectiveCapResponse | None = None
+    from_rules: list[int] | None = None
+    warnings: list[str] | None = None
+
+
+class UserSpeedRuleResponse(BaseModel):
+    id: int
+    name: str
+    active_now: bool | None
+    active_applied: bool
+    next_change_at: datetime | None
+    overridden: bool
 
 
 class UserSpeedResponse(BaseModel):
@@ -75,4 +95,6 @@ class UserSpeedResponse(BaseModel):
     up_mbps: int | None
     cap_revision: int | None
     scope: SpeedScopeResponse | None
+    source: SpeedSource
+    rules: list[UserSpeedRuleResponse]
     per_node: list[NodeCapStateResponse]

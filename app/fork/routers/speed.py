@@ -14,6 +14,7 @@ from app.fork.crud.user_locks import lock_user_rows
 from app.fork.models.speed import MAX_SPEED_LEVELS, SpeedLevel
 from app.fork.operation import speed_push
 from app.fork.speed_schemas import (
+    EffectiveCapResponse,
     NodeCapStateResponse,
     SpeedLevelPayload,
     SpeedLevelRef,
@@ -23,6 +24,7 @@ from app.fork.speed_schemas import (
     SpeedScopeResponse,
     UserSpeedLevelPayload,
     UserSpeedResponse,
+    UserSpeedRuleResponse,
 )
 from app.models.admin import AdminDetails
 from app.operation import OperatorType
@@ -59,26 +61,43 @@ async def may_list_levels(admin: AdminDetails = Depends(get_current)) -> AdminDe
     )
 
 
-def _level_response(level: SpeedLevel, users_using: int) -> SpeedLevelResponse:
+def as_utc(moment: datetime | None) -> datetime | None:
+    if moment is None:
+        return None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC)
+    return moment.astimezone(UTC)
+
+
+def _level_response(level: SpeedLevel, users_using: int, rules_using: int) -> SpeedLevelResponse:
     return SpeedLevelResponse(
         id=level.id,
         name=level.name,
         down_mbps=level.down_mbps,
         up_mbps=level.up_mbps,
         users_using=users_using,
+        rules_using=rules_using,
         created_at=level.created_at,
         updated_at=level.updated_at,
     )
 
 
-def _in_use(users_using: int) -> JSONResponse:
+def _in_use(users_using: int, rules_using: int) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_409_CONFLICT,
         content={
-            "detail": f"The speed level is assigned to {users_using} user(s); move them to another level first",
+            "detail": (
+                f"The speed level is assigned to {users_using} user(s) and used by {rules_using} speed rule(s); "
+                "move them to another level first"
+            ),
             "users_using": users_using,
+            "rules_using": rules_using,
         },
     )
+
+
+async def _level_usage(db: AsyncSession, level_id: int) -> tuple[int, int]:
+    return await speed_crud.level_users_count(db, level_id), await speed_crud.level_rules_count(db, level_id)
 
 
 async def _refuse(db: AsyncSession, code: int, detail: str):
@@ -139,6 +158,12 @@ def _may(admin: AdminDetails, resource: str, action: str) -> bool:
     return True
 
 
+def _effective(cap: speed_crud.EffectiveCap | None) -> EffectiveCapResponse | None:
+    if cap is None:
+        return None
+    return EffectiveCapResponse(down_mbps=cap.down_mbps, up_mbps=cap.up_mbps, inbound_tags=list(cap.inbound_tags))
+
+
 def _node_row(node: speed_crud.NodeCapView, names: bool, states: bool) -> NodeCapStateResponse:
     return NodeCapStateResponse(
         node_id=node.node_id,
@@ -147,6 +172,20 @@ def _node_row(node: speed_crud.NodeCapView, names: bool, states: bool) -> NodeCa
         reason=node.reason if states else None,
         confirmed_at=node.confirmed_at if states else None,
         uncapped_backends=node.uncapped_backends if states else None,
+        effective=_effective(node.effective) if states else None,
+        from_rules=list(node.from_rules) if states else None,
+        warnings=list(node.warnings) if states else None,
+    )
+
+
+def _user_rule(rule: speed_crud.UserRuleView) -> UserSpeedRuleResponse:
+    return UserSpeedRuleResponse(
+        id=rule.id,
+        name=rule.name,
+        active_now=rule.active_now,
+        active_applied=rule.active_applied,
+        next_change_at=as_utc(rule.next_change_at),
+        overridden=rule.overridden,
     )
 
 
@@ -162,6 +201,8 @@ async def _user_speed(db: AsyncSession, username: str, user_id: int, admin: Admi
         up_mbps=level.up_mbps if level is not None else None,
         cap_revision=view.cap_revision,
         scope=_scope_response(view.scope),
+        source=view.source,
+        rules=[_user_rule(rule) for rule in view.rules],
         per_node=[_node_row(node, names, states) for node in view.per_node],
     )
 
@@ -173,7 +214,7 @@ async def list_speed_levels(
 ):
     levels = await speed_crud.levels_with_counts(db)
     return SpeedLevelsResponse(
-        levels=[_level_response(level, users) for level, users in levels], max_levels=MAX_SPEED_LEVELS
+        levels=[_level_response(level, users, rules) for level, users, rules in levels], max_levels=MAX_SPEED_LEVELS
     )
 
 
@@ -194,7 +235,7 @@ async def create_speed_level(
         await db.commit()
     except IntegrityError:
         await _refuse(db, status.HTTP_409_CONFLICT, NAME_TAKEN)
-    return _level_response(level, 0)
+    return _level_response(level, 0, 0)
 
 
 @router.put("/speed-levels/{level_id}", response_model=SpeedLevelResponse)
@@ -217,15 +258,17 @@ async def edit_speed_level(
     level.up_mbps = payload.up_mbps
     level.updated_at = datetime.now(UTC)
     await db.flush()
-    entries = await speed_crud.restamp_level(db, level) if caps_changed else []
-    users_using = await speed_crud.level_users_count(db, level_id)
+    plans, fanned_out = await speed_crud.restamp_level(db, level) if caps_changed else ([], False)
+    users_using, rules_using = await _level_usage(db, level_id)
     try:
         await db.commit()
     except IntegrityError:
         await _refuse(db, status.HTTP_409_CONFLICT, NAME_TAKEN)
-    if entries:
-        speed_push.schedule_push(entries)
-    return _level_response(level, users_using)
+    if plans:
+        speed_push.schedule_push(plans)
+    if fanned_out:
+        speed_push.nudge_reconcile()
+    return _level_response(level, users_using, rules_using)
 
 
 @router.delete("/speed-levels/{level_id}")
@@ -239,16 +282,16 @@ async def delete_speed_level(
     level = await speed_crud.get_level(db, level_id, for_update=True)
     if level is None:
         await _refuse(db, status.HTTP_404_NOT_FOUND, LEVEL_NOT_FOUND)
-    users_using = await speed_crud.level_users_count(db, level_id)
-    if users_using:
+    users_using, rules_using = await _level_usage(db, level_id)
+    if users_using or rules_using:
         await db.rollback()
-        return _in_use(users_using)
+        return _in_use(users_using, rules_using)
     await db.delete(level)
     try:
         await db.commit()
     except IntegrityError:
         await db.rollback()
-        return _in_use(await speed_crud.level_users_count(db, level_id))
+        return _in_use(*await _level_usage(db, level_id))
     return {"id": level_id}
 
 
@@ -279,14 +322,14 @@ async def assign_speed_level(
         if level is None:
             await _refuse(db, status.HTTP_404_NOT_FOUND, LEVEL_NOT_FOUND)
     try:
-        entries = await speed_crud.assign_level(db, user_id, level, scope)
+        plans = await speed_crud.assign_level(db, user_id, level, scope)
         await db.commit()
     except LookupError:
         await _refuse(db, status.HTTP_404_NOT_FOUND, LEVEL_NOT_FOUND)
     except IntegrityError:
         await _refuse(db, status.HTTP_409_CONFLICT, LEVEL_REMOVED)
-    if entries:
-        speed_push.schedule_push(entries)
+    if plans:
+        speed_push.schedule_push(plans)
     return await _user_speed(db, name, user_id, admin)
 
 
