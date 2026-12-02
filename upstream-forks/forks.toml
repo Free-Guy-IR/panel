@@ -24,9 +24,7 @@ fork = "Free-Guy-IR/node"
 upstream = "PasarGuard/node"
 tracker_branch = "main"
 tracker_path = ".github/workflows/upstream-drift.yml"
-pending_until = "2026-10-20"
-pending_reason = "the drift check (scripts/upstream_drift.sh with .github/upstream-waivers.txt, first added in node commit ed5fd64) is only on unpublished node branches (release/v0.6.21 and release/v0.6.21-acct-drift6) and reaches main with the 0.6.21 release; until then Xray-core, sing-box and sing-quic releases and advisories are watched only by that unpublished check"
-reason = "the node drift check watches Xray-core, sing-box and sing-quic releases, security commits and advisories against the pins in the node Dockerfile; its mtg section was retired on 2026-11-10 with the MTProto backend"
+reason = "the node drift check watches Xray-core releases, security commits and advisories against the pins in the node Dockerfile; its mtg section was retired on 2026-11-10 with the MTProto backend, and its sing-box and sing-quic sections with feature 004"
 
 [[repo]]
 name = "scripts"
@@ -94,14 +92,6 @@ ledger = "upstream-forks/mtg.md"
 snapshot = "upstream-forks/mtg.refs"
 release_refs = ["refs/remotes/upstream/master", "refs/upstream-tags/*"]
 reason = "every 9seconds/mtg branch and tag is tracked here commit by commit against fork main, the fork default branch, which carries fork master and the merge of upstream v2.3.0; upstream releases from master. The node dropped its mtg require and replace on 2026-11-10 with the MTProto backend, so no node pin points here any more; the fork repository stays tracked so the backend can be rebuilt from work/r11/MED/mtproto.med without starting the mtg fork over"
-
-[[repo]]
-name = "sing-box"
-mode = "covered-by"
-fork = "Free-Guy-IR/sing-box"
-upstream = "SagerNet/sing-box"
-covered_by = "node-drift"
-reason = "the fork is a patch branch (v1.13.14-hotreload) on a sing-box release, not a mirror of upstream development; the node drift check watches sing-box and sing-quic releases, advisories and security commits against the pin in the node Dockerfile"
 
 [[repo]]
 name = "singbox-config-kit"
