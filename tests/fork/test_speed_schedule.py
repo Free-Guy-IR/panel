@@ -228,4 +228,4 @@ def test_times_round_trip_as_hh_mm():
 
 def test_naive_instants_are_refused():
     with pytest.raises(ScheduleError):
-        active_at(DAY, datetime(2026, 12, 2, 12, 0))
+        active_at(DAY, datetime(2026, 12, 2, 12, 0, tzinfo=UTC).replace(tzinfo=None))
