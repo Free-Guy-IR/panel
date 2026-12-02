@@ -59,6 +59,11 @@ def _start_rounds() -> None:
     speed_reconcile._reconcile_tasks.append(asyncio.create_task(speed_reconcile._reconcile_forever()))
 
 
+def _lead_the_jobs(monkeypatch) -> None:
+    monkeypatch.setattr(speed_reconcile, "needs_job_leader", lambda: True)
+    monkeypatch.setattr(speed_reconcile, "is_job_leader", lambda: True)
+
+
 async def test_a_node_stuck_behind_its_bridge_lock_does_not_hold_back_the_others(fleet, monkeypatch):
     (user_id,) = await _users(fleet, 1)
     stuck_id, other_id = await _nodes(fleet, 2)
@@ -68,10 +73,12 @@ async def test_a_node_stuck_behind_its_bridge_lock_does_not_hold_back_the_others
     fleet.install({stuck_id: stuck, other_id: other})
     await _assign(user_id, await _level(fleet, 10))
     _fast_rounds(monkeypatch)
+    _lead_the_jobs(monkeypatch)
     await stuck._node_lock.acquire()
     _start_rounds()
     try:
         served = await _eventually(lambda: other.requests, 3.0)
+        stuck_still_in_its_round = speed_push._state.lock(stuck_id).locked()
     finally:
         await speed_reconcile.stop_speed_reconcile()
         stuck._node_lock.release()
@@ -79,6 +86,7 @@ async def test_a_node_stuck_behind_its_bridge_lock_does_not_hold_back_the_others
         await stuck._json_client.close()
 
     assert served
+    assert stuck_still_in_its_round
     assert other.requests[0][1] is True
 
 
