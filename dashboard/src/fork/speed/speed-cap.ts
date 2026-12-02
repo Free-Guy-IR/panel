@@ -10,12 +10,15 @@ export const UNLIMITED_VALUE = 'unlimited'
 
 export type NodeCapTone = 'applied' | 'not_applied' | 'not_supported'
 
+export type SpeedSource = 'personal' | 'group' | 'none'
+
 export interface SpeedLevel {
   id: number
   name: string
   down_mbps: number
   up_mbps: number | null
   users_using: number
+  rules_using?: number
   created_at: string
   updated_at: string
 }
@@ -31,6 +34,12 @@ export interface SpeedLevelPayload {
   up_mbps: number | null
 }
 
+export interface EffectiveCap {
+  down_mbps: number
+  up_mbps: number | null
+  inbound_tags: string[] | null
+}
+
 export interface NodeCapStatus {
   node_id: number
   node_name: string | null
@@ -38,6 +47,18 @@ export interface NodeCapStatus {
   reason: string | null
   confirmed_at: string | null
   uncapped_backends: string[] | null
+  effective?: EffectiveCap | null
+  from_rules?: number[] | null
+  warnings?: string[] | null
+}
+
+export interface UserRuleRef {
+  id: number
+  name: string
+  active_now: boolean | null
+  active_applied: boolean
+  next_change_at: string | null
+  overridden: boolean
 }
 
 export interface UserSpeed {
@@ -48,6 +69,8 @@ export interface UserSpeed {
   cap_revision: number | null
   per_node: NodeCapStatus[]
   scope?: SpeedScope | null
+  source?: SpeedSource
+  rules?: UserRuleRef[]
 }
 
 export type LevelField = 'name' | 'down' | 'up' | 'form'
@@ -69,7 +92,7 @@ export interface LevelFormContext {
 export type LevelFormResult = { ok: true; payload: SpeedLevelPayload } | { ok: false; errors: Partial<Record<LevelField, LevelFormError>> }
 
 export type SpeedError =
-  | { kind: 'in_use'; usersUsing: number }
+  | { kind: 'in_use'; usersUsing: number; rulesUsing?: number }
   | { kind: 'name_taken' }
   | { kind: 'too_many' }
   | { kind: 'level_removed' }
@@ -150,7 +173,7 @@ export function validateLevelForm(input: LevelFormInput, context: LevelFormConte
   return { ok: true, payload: { name, down_mbps: down.value as number, up_mbps: up.value } }
 }
 
-function errorStatus(error: unknown): number | null {
+export function errorStatus(error: unknown): number | null {
   if (typeof error !== 'object' || error === null) return null
   const candidate = error as { status?: unknown; statusCode?: unknown; response?: { status?: unknown } }
   for (const value of [candidate.status, candidate.statusCode, candidate.response?.status]) {
@@ -159,13 +182,13 @@ function errorStatus(error: unknown): number | null {
   return null
 }
 
-function errorData(error: unknown): Record<string, unknown> | null {
+export function errorData(error: unknown): Record<string, unknown> | null {
   if (typeof error !== 'object' || error === null) return null
   const data = (error as { data?: unknown }).data
   return typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : null
 }
 
-function detailText(detail: unknown): string | null {
+export function detailText(detail: unknown): string | null {
   if (typeof detail === 'string') return detail
   if (Array.isArray(detail)) {
     const messages = detail
@@ -176,13 +199,17 @@ function detailText(detail: unknown): string | null {
   return null
 }
 
+const usageCount = (value: unknown): number | null => (typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null)
+
 export function describeSpeedError(error: unknown): SpeedError {
   const status = errorStatus(error)
   const data = errorData(error)
   const detail = detailText(data?.detail)
   if (status === 409) {
-    const usersUsing = data?.users_using
-    if (typeof usersUsing === 'number' && Number.isInteger(usersUsing) && usersUsing >= 0) return { kind: 'in_use', usersUsing }
+    const usersUsing = usageCount(data?.users_using)
+    const rulesUsing = usageCount(data?.rules_using)
+    if (rulesUsing !== null) return { kind: 'in_use', usersUsing: usersUsing ?? 0, rulesUsing }
+    if (usersUsing !== null) return { kind: 'in_use', usersUsing }
     if (detail === NAME_TAKEN_DETAIL) return { kind: 'name_taken' }
     if (detail !== null && TOO_MANY_DETAIL.test(detail)) return { kind: 'too_many' }
     if (detail === LEVEL_REMOVED_DETAIL) return { kind: 'level_removed' }

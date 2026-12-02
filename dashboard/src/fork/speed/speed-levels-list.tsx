@@ -49,7 +49,8 @@ export default function SpeedLevelsList({ isDialogOpen, onOpenChange }: SpeedLev
     [canManage, form, onOpenChange],
   )
 
-  const columns = useSpeedLevelsListColumns({ canManage, onEdit: handleEdit })
+  const showRules = levels.some(level => typeof level.rules_using === 'number')
+  const columns = useSpeedLevelsListColumns({ canManage, onEdit: handleEdit, showRules })
 
   if (!permissions.canListLevels) {
     return <p className="text-muted-foreground text-sm">{t('settings.speedLevels.noListPermission')}</p>

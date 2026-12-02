@@ -10,9 +10,10 @@ import { mbpsText } from './speed-messages'
 interface SpeedLevelColumnsOptions {
   canManage: boolean
   onEdit: (level: SpeedLevel) => void
+  showRules?: boolean
 }
 
-export function buildSpeedLevelColumns(t: TFunction, { canManage, onEdit }: SpeedLevelColumnsOptions): ListColumn<SpeedLevel>[] {
+export function buildSpeedLevelColumns(t: TFunction, { canManage, onEdit, showRules = false }: SpeedLevelColumnsOptions): ListColumn<SpeedLevel>[] {
   return [
     {
       id: 'name',
@@ -43,6 +44,20 @@ export function buildSpeedLevelColumns(t: TFunction, { canManage, onEdit }: Spee
       width: '1fr',
       cell: level => <span className="text-muted-foreground text-xs tabular-nums">{level.users_using}</span>,
     },
+    ...(showRules
+      ? [
+          {
+            id: 'rules',
+            header: t('settings.speedLevels.rules.column'),
+            width: '1fr',
+            cell: (level: SpeedLevel) => (
+              <span data-count="rules" className="text-muted-foreground text-xs tabular-nums">
+                {level.rules_using ?? 0}
+              </span>
+            ),
+          },
+        ]
+      : []),
     ...(canManage
       ? [
           {
@@ -58,7 +73,7 @@ export function buildSpeedLevelColumns(t: TFunction, { canManage, onEdit }: Spee
   ]
 }
 
-export function useSpeedLevelsListColumns({ canManage, onEdit }: SpeedLevelColumnsOptions) {
+export function useSpeedLevelsListColumns({ canManage, onEdit, showRules = false }: SpeedLevelColumnsOptions) {
   const { t } = useTranslation()
-  return useMemo(() => buildSpeedLevelColumns(t, { canManage, onEdit }), [t, canManage, onEdit])
+  return useMemo(() => buildSpeedLevelColumns(t, { canManage, onEdit, showRules }), [t, canManage, onEdit, showRules])
 }

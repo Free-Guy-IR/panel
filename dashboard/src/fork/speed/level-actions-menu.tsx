@@ -9,7 +9,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { describeSpeedError, type SpeedLevel } from './speed-cap'
 import { useDeleteSpeedLevel } from './speed-client'
-import { deleteErrorDescription } from './speed-messages'
+import { deleteErrorDescription, levelInUseWarning } from './speed-messages'
 
 interface SpeedLevelActionsMenuProps {
   level: SpeedLevel
@@ -21,6 +21,7 @@ interface SpeedLevelActionsMenuProps {
 const DeleteAlertDialog = ({ level, isOpen, onClose, onConfirm }: { level: SpeedLevel; isOpen: boolean; onClose: () => void; onConfirm: () => void }) => {
   const { t } = useTranslation()
   const dir = useDirDetection()
+  const inUseWarning = levelInUseWarning(t, level)
 
   return (
     <AlertDialog open={isOpen} onOpenChange={onClose}>
@@ -32,11 +33,7 @@ const DeleteAlertDialog = ({ level, isOpen, onClose, onConfirm }: { level: Speed
               <p>
                 {t('settings.speedLevels.deleteConfirm')} <bdi className="text-foreground font-medium">{level.name}</bdi>
               </p>
-              {level.users_using > 0 && (
-                <p className="text-destructive">
-                  {t('settings.speedLevels.errors.inUse', { count: level.users_using })}. {t('settings.speedLevels.errors.inUseHint')}
-                </p>
-              )}
+              {inUseWarning && <p className="text-destructive">{inUseWarning}</p>}
             </div>
           </AlertDialogDescription>
         </AlertDialogHeader>

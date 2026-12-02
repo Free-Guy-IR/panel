@@ -1,6 +1,7 @@
 import { fetcher } from '@/service/http'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { needsPolling, type SpeedLevel, type SpeedLevelPayload, type SpeedLevelsResponse, type UserSpeed } from './speed-cap'
+import { rulesNeedFastPolling } from './speed-rule'
 import type { SpeedScope } from './speed-scope'
 
 export const SPEED_LEVELS_PATH = '/api/fork/speed-levels'
@@ -41,7 +42,7 @@ export function useUserSpeed(username: string | null, enabled: boolean) {
     enabled: enabled && !!username,
     retry: false,
     refetchOnWindowFocus: false,
-    refetchInterval: query => (needsPolling(query.state.data) ? USER_SPEED_POLL_MS : false),
+    refetchInterval: query => (needsPolling(query.state.data) || rulesNeedFastPolling(query.state.data?.rules) ? USER_SPEED_POLL_MS : false),
   })
 }
 
