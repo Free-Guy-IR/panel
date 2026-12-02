@@ -4,8 +4,8 @@ import { cn } from '@/lib/utils'
 import dayjs from 'dayjs'
 import { AlertTriangle, CheckCircle2, CircleSlash, Clock, type LucideIcon } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
-import { uncappedBackends, visibleTone, type NodeCapStatus, type NodeCapTone } from './speed-cap'
-import { reasonText, stateLabel } from './speed-messages'
+import { uncappedBackends, visibleTone, type NodeCapStatus, type NodeCapTone, type UserRuleRef } from './speed-cap'
+import { mbpsText, mergeWarningText, reasonText, stateLabel } from './speed-messages'
 
 const TONE_CLASSES: Record<NodeCapTone, string> = {
   applied: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400',
@@ -36,8 +36,59 @@ export function UncappedWarning({ backends }: { backends: string[] }) {
   )
 }
 
-export function NodeCapList({ perNode, levelAssigned }: { perNode: NodeCapStatus[]; levelAssigned: boolean }) {
+function EffectiveCapLine({ node, ruleNames }: { node: NodeCapStatus; ruleNames: ReadonlyMap<number, string> }) {
   const { t } = useTranslation()
+  const cap = node.effective
+  if (cap === undefined) return null
+  if (cap === null) return <p className="text-muted-foreground text-xs">{t('settings.speedLevels.rules.node.noCapHere')}</p>
+  const tags = cap.inbound_tags ?? []
+  const fromRules = node.from_rules ?? []
+  const warnings = node.warnings ?? []
+  return (
+    <div data-effective={node.node_id} className="space-y-1 text-xs leading-relaxed">
+      <p className="flex flex-wrap gap-x-2 gap-y-0.5">
+        <span className="text-muted-foreground">{t('settings.speedLevels.rules.node.inForce')}:</span>
+        <span>
+          {t('settings.speedLevels.columns.download')} {mbpsText(t, cap.down_mbps)}
+        </span>
+        <span>
+          {t('settings.speedLevels.columns.upload')} {mbpsText(t, cap.up_mbps)}
+        </span>
+        {tags.length > 0 ? (
+          <bdi dir="ltr" className="font-mono">
+            {tags.join(', ')}
+          </bdi>
+        ) : (
+          <span>{t('settings.speedLevels.rules.node.allConfigs')}</span>
+        )}
+      </p>
+      {fromRules.length > 0 && (
+        <p className="flex flex-wrap gap-x-1.5">
+          <span className="text-muted-foreground">{t('settings.speedLevels.rules.node.fromRules')}:</span>
+          {fromRules.map((ruleId, index) => (
+            <bdi key={ruleId}>
+              {ruleNames.get(ruleId) ?? `#${ruleId}`}
+              {index < fromRules.length - 1 ? ',' : ''}
+            </bdi>
+          ))}
+        </p>
+      )}
+      {warnings.map(warning => (
+        <p key={warning} data-merge-warning={warning} className="text-amber-700 dark:text-amber-400">
+          {mergeWarningText(t, warning) ?? (
+            <>
+              {t('settings.speedLevels.rules.node.otherWarning')} <code>{warning}</code>
+            </>
+          )}
+        </p>
+      ))}
+    </div>
+  )
+}
+
+export function NodeCapList({ perNode, levelAssigned, rules = [] }: { perNode: NodeCapStatus[]; levelAssigned: boolean; rules?: readonly UserRuleRef[] }) {
+  const { t } = useTranslation()
+  const ruleNames = new Map(rules.map(rule => [rule.id, rule.name]))
   if (!perNode.length) {
     return levelAssigned ? <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.noNodes')}</p> : null
   }
@@ -63,6 +114,7 @@ export function NodeCapList({ perNode, levelAssigned }: { perNode: NodeCapStatus
                     <bdi>{reason}</bdi>
                   </p>
                 )}
+                {tone !== null && <EffectiveCapLine node={node} ruleNames={ruleNames} />}
                 {levelAssigned && backends.length > 0 && (
                   <p className="text-xs text-amber-700 dark:text-amber-400">
                     {t('settings.speedLevels.nodeUncapped')}:{' '}

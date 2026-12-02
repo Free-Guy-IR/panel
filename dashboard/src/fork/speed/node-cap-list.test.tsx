@@ -7,6 +7,7 @@ import { I18nextProvider } from 'react-i18next'
 import { mergeForkLocale } from '@/fork/locales'
 import { NodeCapList } from './node-cap-list'
 import type { NodeCapStatus } from './speed-cap'
+import type { UserRuleRef } from './speed-rule'
 import { deleteErrorDescription, formErrorMessage, speedErrorMessage } from './speed-messages'
 
 const dashboardRoot = join(import.meta.dir, '..', '..', '..')
@@ -161,5 +162,76 @@ describe('speed error messages', () => {
     expect(formErrorMessage(i18n.t, 'mbps_out_of_range')).toBe('Enter a value from 1 to 10000 Mbit/s.')
     expect(formErrorMessage(i18n.t, 'too_many_levels')).toBe('At most 32 speed levels can exist.')
     expect(formErrorMessage(i18n.t, 'name_too_long')).toBe('The name can be at most 64 characters.')
+  })
+})
+
+const governing: UserRuleRef[] = [
+  { id: 7, name: 'namah day', active_now: true, active_applied: true, next_change_at: null, overridden: false },
+  { id: 8, name: 'arzan all day', active_now: true, active_applied: true, next_change_at: null, overridden: false },
+]
+
+const renderWithRules = async (lng: 'en' | 'fa', perNode: NodeCapStatus[]) => {
+  const i18n = await makeI18n(lng)
+  return renderToStaticMarkup(
+    <I18nextProvider i18n={i18n}>
+      <NodeCapList perNode={perNode} levelAssigned rules={governing} />
+    </I18nextProvider>,
+  )
+}
+
+const combined = node({
+  node_id: 27,
+  node_name: 'Canada',
+  effective: { down_mbps: 20, up_mbps: null, inbound_tags: ['vless-ws', 'vmess-xhttp-canada'] },
+  from_rules: [7, 8],
+  warnings: ['stricter', 'shared'],
+})
+
+describe('the cap in force on each node from group rules', () => {
+  it('shows the effective cap, its configs and the rules it comes from', async () => {
+    const html = await renderWithRules('en', [combined])
+    expect(html).toContain('In force here')
+    expect(html).toMatch(/data-effective="27"[^>]*>/)
+    expect(html).toContain('20 Mbit/s')
+    expect(html).toContain('Unlimited')
+    expect(html).toContain('vless-ws, vmess-xhttp-canada')
+    expect(html).toContain('From rules')
+    expect(html).toContain('namah day')
+    expect(html).toContain('arzan all day')
+  })
+
+  it('warns plainly when the node combined rules more strictly and when configs share one cap', async () => {
+    const en = await renderWithRules('en', [combined])
+    expect(en).toContain('data-merge-warning="stricter"')
+    expect(en).toContain('Stricter than one of the rules')
+    expect(en).toContain('data-merge-warning="shared"')
+    expect(en).toContain('these configs share one cap')
+    const fa = await renderWithRules('fa', [combined])
+    expect(fa).toContain('سخت‌تر از یکی از قوانین')
+    expect(fa).toContain('یک سقف مشترک دارند')
+  })
+
+  it('says every config when the cap covers every entry point', async () => {
+    const html = await renderWithRules('en', [node({ effective: { down_mbps: 50, up_mbps: 10, inbound_tags: [] }, from_rules: [7], warnings: [] })])
+    expect(html).toContain('all configs')
+    expect(html).toContain('10 Mbit/s')
+    expect(html).not.toContain('data-merge-warning')
+  })
+
+  it('says there is no cap here when no active rule covers the node now', async () => {
+    const html = await renderWithRules('en', [node({ effective: null, from_rules: [], warnings: [] })])
+    expect(html).toContain('No cap here right now')
+    expect(html).not.toContain('In force here')
+  })
+
+  it('shows no cap line for a node whose details are hidden', async () => {
+    const html = await renderWithRules('en', [node({ node_id: 7, node_name: null, state: null, reason: null, confirmed_at: null, uncapped_backends: null, effective: null, from_rules: null, warnings: null })])
+    expect(html).not.toContain('No cap here right now')
+    expect(html).not.toContain('In force here')
+  })
+
+  it('shows a rule it cannot name by its id', async () => {
+    const html = await renderWithRules('en', [node({ effective: { down_mbps: 20, up_mbps: null, inbound_tags: null }, from_rules: [99], warnings: [] })])
+    expect(html).toContain('#99')
   })
 })

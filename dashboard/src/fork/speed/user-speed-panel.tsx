@@ -1,4 +1,5 @@
 import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { LoaderButton } from '@/components/ui/loader-button'
@@ -13,7 +14,9 @@ import { toast } from 'sonner'
 import { NodeCapList } from './node-cap-list'
 import { UNLIMITED_VALUE, describeSpeedError, levelSelectValue, parseLevelSelectValue, speedPermissions, type SpeedLevel, type UserSpeed } from './speed-cap'
 import { useAssignUserSpeedLevel, useSpeedLevels, useUserSpeed } from './speed-client'
-import { mbpsText, speedErrorMessage, speedErrorWithDetail } from './speed-messages'
+import { mbpsText, sourceLabel, speedErrorMessage, speedErrorWithDetail } from './speed-messages'
+import { DEFAULT_ZONE, speedSource, wallClock } from './speed-rule'
+import { RuleStatusBadges } from './speed-rule-status'
 import { SpeedScopeEditor } from './speed-scope-editor'
 import { EVERYWHERE, assignmentBody, assignmentChanged, scopeDraftFrom, scopeError, scopeWarnings, type ScopeDraft } from './speed-scope'
 
@@ -59,6 +62,59 @@ function ScopeSummary({ speed }: { speed: UserSpeed }) {
           </div>
         )}
       </div>
+    </div>
+  )
+}
+
+export function SpeedSourceSummary({ speed, zone }: { speed: UserSpeed; zone: string }) {
+  const { t } = useTranslation()
+  const source = speedSource(speed)
+  const rules = speed.rules ?? []
+
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2 text-sm">
+        <span className="text-muted-foreground text-xs">{t('settings.speedLevels.rules.user.source')}:</span>
+        <span data-source={source} className="font-medium">
+          {sourceLabel(t, source)}
+        </span>
+      </div>
+      {source === 'personal' && rules.length > 0 && <p className="text-xs text-amber-700 dark:text-amber-400">{t('settings.speedLevels.rules.user.overrideNote')}</p>}
+      {rules.length > 0 && (
+        <ul className="divide-y rounded-md border">
+          {rules.map(rule => {
+            const nextChange = wallClock(rule.next_change_at, zone)
+            return (
+              <li key={rule.id} className="flex flex-col gap-1.5 p-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <bdi className="truncate text-sm font-medium">{rule.name}</bdi>
+                  <RuleStatusBadges rule={rule} />
+                  {rule.overridden && (
+                    <Badge variant="outline" data-overridden="true" className="font-normal">
+                      {t('settings.speedLevels.rules.user.overridden')}
+                    </Badge>
+                  )}
+                </div>
+                <div className="text-muted-foreground flex flex-wrap items-center gap-x-1.5 text-xs">
+                  {nextChange ? (
+                    <>
+                      <span>{t('settings.speedLevels.rules.fields.nextChange')}:</span>
+                      <bdi data-time="next-change" dir="ltr" className="tabular-nums">
+                        {nextChange}
+                      </bdi>
+                      <bdi dir="ltr" className="font-mono text-[11px]">
+                        {zone}
+                      </bdi>
+                    </>
+                  ) : (
+                    <span>{t('settings.speedLevels.rules.user.noNextChange')}</span>
+                  )}
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
     </div>
   )
 }
@@ -115,6 +171,10 @@ export function UserSpeedPanel({ username }: { username: string }) {
 
   const chosen = parseLevelSelectValue(selection)
   const levelAssigned = speed.level !== null
+  const source = speedSource(speed)
+  const capped = source !== 'none'
+  const inRuledGroups = (speed.rules ?? []).length > 0
+  const groupCapped = source === 'group'
   const blocked = chosen === undefined || (chosen !== null && scopeError(draft) !== null)
   const changed = chosen !== undefined && assignmentChanged(speed, chosen, draft)
 
@@ -133,10 +193,14 @@ export function UserSpeedPanel({ username }: { username: string }) {
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="min-w-0 space-y-1">
-          <div className="text-muted-foreground text-xs">{t('settings.speedLevels.user.current')}</div>
+          <div className="text-muted-foreground text-xs">{groupCapped ? t('settings.speedLevels.rules.user.personalLevel') : t('settings.speedLevels.user.current')}</div>
           <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
             <Gauge className="h-4 w-4 shrink-0" />
-            {levelAssigned ? <bdi>{speed.level?.name}</bdi> : <span>{t('settings.speedLevels.user.noLimit')}</span>}
+            {levelAssigned ? (
+              <bdi>{speed.level?.name}</bdi>
+            ) : (
+              <span>{groupCapped ? t('settings.speedLevels.rules.user.noPersonalLevel') : t('settings.speedLevels.user.noLimit')}</span>
+            )}
           </div>
           {levelAssigned && (
             <div className="text-muted-foreground flex flex-wrap gap-x-3 text-xs">
@@ -155,6 +219,8 @@ export function UserSpeedPanel({ username }: { username: string }) {
         </Button>
       </div>
 
+      <SpeedSourceSummary speed={speed} zone={DEFAULT_ZONE} />
+
       {levelAssigned && <ScopeSummary speed={speed} />}
 
       {permissions.canAssignLevel ? (
@@ -166,7 +232,7 @@ export function UserSpeedPanel({ username }: { username: string }) {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={UNLIMITED_VALUE}>{t('settings.speedLevels.user.noLimit')}</SelectItem>
+                <SelectItem value={UNLIMITED_VALUE}>{inRuledGroups ? t('settings.speedLevels.rules.user.useGroupRules') : t('settings.speedLevels.user.noLimit')}</SelectItem>
                 {options.map(level => (
                   <SelectItem key={level.id} value={levelSelectValue(level.id)}>
                     <bdi>{level.name}</bdi>
@@ -189,12 +255,12 @@ export function UserSpeedPanel({ username }: { username: string }) {
         <p className="text-muted-foreground text-xs">{t('settings.speedLevels.user.noAssignPermission')}</p>
       )}
 
-      {levelAssigned && <p className="text-muted-foreground text-xs">{t('settings.speedLevels.perNodeNote')}</p>}
+      {capped && <p className="text-muted-foreground text-xs">{t('settings.speedLevels.perNodeNote')}</p>}
 
-      {(levelAssigned || speed.per_node.length > 0) && (
+      {(capped || speed.per_node.length > 0) && (
         <div className="space-y-2">
           <div className="text-sm font-medium">{t('settings.speedLevels.user.nodes')}</div>
-          <NodeCapList perNode={speed.per_node} levelAssigned={levelAssigned} />
+          <NodeCapList perNode={speed.per_node} levelAssigned={capped} rules={speed.rules ?? []} />
         </div>
       )}
     </div>
