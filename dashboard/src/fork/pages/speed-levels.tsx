@@ -2,12 +2,15 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { useAdmin } from '@/hooks/use-admin'
-import { Gauge, Plus, Search, UserRound } from 'lucide-react'
+import { Gauge, Plus, Search, UserRound, UsersRound } from 'lucide-react'
 import { useCallback, useState, type FormEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { MAX_SPEED_LEVELS, speedPermissions } from '../speed/speed-cap'
 import { useSpeedLevels } from '../speed/speed-client'
 import SpeedLevelsList from '../speed/speed-levels-list'
+import { MAX_SPEED_RULES, rulePermissions } from '../speed/speed-rule'
+import { useSpeedRules } from '../speed/speed-rules-client'
+import SpeedRulesList from '../speed/speed-rules-list'
 import { UserSpeedPanel } from '../speed/user-speed-panel'
 
 function UserLookupCard() {
@@ -51,6 +54,54 @@ function UserLookupCard() {
             <UserSpeedPanel key={username} username={username} />
           </div>
         )}
+      </CardContent>
+    </Card>
+  )
+}
+
+function GroupRulesCard() {
+  const { t } = useTranslation()
+  const { admin } = useAdmin()
+  const permissions = rulePermissions(admin)
+  const canCreate = permissions.canManageRules && permissions.canListRules
+  const { data } = useSpeedRules(permissions.canListRules)
+  const [isDialogOpen, setIsDialogOpen] = useState(false)
+  const maxRules = data?.max_rules ?? MAX_SPEED_RULES
+  const atLimit = (data?.rules.length ?? 0) >= maxRules
+
+  const handleCreate = useCallback(() => {
+    if (!canCreate || atLimit) return
+    setIsDialogOpen(true)
+  }, [canCreate, atLimit])
+
+  return (
+    <Card>
+      <CardHeader className="flex flex-col gap-3 border-b sm:flex-row sm:items-start sm:justify-between">
+        <div className="space-y-1.5">
+          <CardTitle className="flex items-center gap-2 text-base sm:text-lg">
+            <UsersRound className="h-4 w-4" />
+            {t('settings.speedLevels.rules.title')}
+          </CardTitle>
+          <CardDescription className="space-y-1 text-xs sm:text-sm">
+            <span className="block">{t('settings.speedLevels.rules.description')}</span>
+            <span className="block">{t('settings.speedLevels.rules.personalWins')}</span>
+          </CardDescription>
+        </div>
+        {canCreate && (
+          <Button
+            size="sm"
+            className="h-8 shrink-0 gap-1.5"
+            onClick={handleCreate}
+            disabled={atLimit || !data}
+            title={atLimit ? t('settings.speedLevels.rules.limitReached', { max: maxRules }) : undefined}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t('settings.speedLevels.rules.create')}
+          </Button>
+        )}
+      </CardHeader>
+      <CardContent className="pt-4">
+        <SpeedRulesList isDialogOpen={isDialogOpen} onOpenChange={setIsDialogOpen} />
       </CardContent>
     </Card>
   )
@@ -103,6 +154,8 @@ export default function SpeedLevelsPage() {
           <SpeedLevelsList isDialogOpen={isDialogOpen} onOpenChange={setIsDialogOpen} />
         </CardContent>
       </Card>
+
+      <GroupRulesCard />
 
       <UserLookupCard />
     </div>
