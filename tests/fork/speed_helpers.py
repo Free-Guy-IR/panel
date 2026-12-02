@@ -276,6 +276,7 @@ async def seed_rule(
     active: bool = True,
     enabled: bool = True,
     name: str | None = None,
+    **schedule,
 ) -> int:
     from app.fork.crud.speed import lock_commit_counter, next_commit_revision
     from app.fork.models.speed_rules import SpeedRule, speed_rule_groups, speed_rule_nodes
@@ -291,6 +292,7 @@ async def seed_rule(
             nodes_limited=node_ids is not None,
             inbound_tags=sorted(tags) if tags is not None else None,
             enabled=enabled,
+            **schedule,
         )
         db.add(rule)
         await db.flush()
@@ -374,7 +376,13 @@ async def raise_marker(revision: int) -> None:
 async def drop_rules(rule_ids) -> None:
     from sqlalchemy import delete
 
-    from app.fork.models.speed_rules import SpeedRule, SpeedRuleMember, UserSpeedGroupCap
+    from app.fork.models.speed_rules import (
+        SpeedRule,
+        SpeedRuleMember,
+        UserSpeedGroupCap,
+        speed_rule_groups,
+        speed_rule_nodes,
+    )
 
     rule_ids = list(rule_ids)
     if not rule_ids:
@@ -386,6 +394,8 @@ async def drop_rules(rule_ids) -> None:
         await db.execute(delete(SpeedRuleMember).where(SpeedRuleMember.rule_id.in_(rule_ids)))
         if members:
             await db.execute(delete(UserSpeedGroupCap).where(UserSpeedGroupCap.user_id.in_(members)))
+        await db.execute(delete(speed_rule_groups).where(speed_rule_groups.c.rule_id.in_(rule_ids)))
+        await db.execute(delete(speed_rule_nodes).where(speed_rule_nodes.c.rule_id.in_(rule_ids)))
         await db.execute(delete(SpeedRule).where(SpeedRule.id.in_(rule_ids)))
         await db.commit()
 
@@ -394,3 +404,228 @@ async def drop_groups(group_ids) -> None:
     from app.db.models import Group
 
     await drop_rows(Group, group_ids)
+
+
+MBIT = 1_000_000
+TEHRAN = "Asia/Tehran"
+
+
+def local_instant(year: int, month: int, day: int, hour: int, minute: int, second: int = 0, zone: str = TEHRAN):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime(year, month, day, hour, minute, second, tzinfo=ZoneInfo(zone)).astimezone(UTC)
+
+
+def rule_draft(
+    level_id: int,
+    group_ids,
+    *,
+    name: str | None = None,
+    nodes=None,
+    tags=(),
+    window: tuple[str, str] | None = None,
+    days=None,
+    zone: str = TEHRAN,
+    enabled: bool = True,
+):
+    from app.fork.crud.speed import Scope
+    from app.fork.crud.speed_rules import RuleDraft
+    from app.fork.speed_schedule import ALWAYS, EVERY_DAY, WINDOW, days_to_mask, parse_hhmm
+
+    mode, start, end = ALWAYS, None, None
+    if window is not None:
+        mode, start, end = WINDOW, parse_hhmm(window[0]), parse_hhmm(window[1])
+    return RuleDraft(
+        name=name or unique_name("rule"),
+        level_id=level_id,
+        group_ids=tuple(group_ids),
+        scope=Scope(frozenset(nodes) if nodes is not None else None, tuple(sorted(tags))),
+        schedule_mode=mode,
+        window_start_minute=start,
+        window_end_minute=end,
+        days_mask=days_to_mask(days) if days else EVERY_DAY,
+        timezone=zone,
+        enabled=enabled,
+    )
+
+
+async def create_rule_row(draft, now) -> int:
+    from app.db.base import begin_immediate_if_sqlite
+    from app.fork.crud import speed_rules
+
+    async with TestSession() as db:
+        await begin_immediate_if_sqlite(db)
+        rule = await speed_rules.create_rule(db, draft, now)
+        await db.commit()
+        return rule.id
+
+
+async def update_rule_row(rule_id: int, draft, now) -> None:
+    from app.db.base import begin_immediate_if_sqlite
+    from app.fork.crud import speed_rules
+
+    async with TestSession() as db:
+        await begin_immediate_if_sqlite(db)
+        await speed_rules.update_rule(db, rule_id, draft, now)
+        await db.commit()
+
+
+async def delete_rule_row(rule_id: int) -> None:
+    from app.db.base import begin_immediate_if_sqlite
+    from app.fork.crud import speed_rules
+
+    async with TestSession() as db:
+        await begin_immediate_if_sqlite(db)
+        await speed_rules.delete_rule(db, rule_id)
+        await db.commit()
+
+
+async def absorb_into_rule(rule_id: int, *, dry_run: bool, now):
+    from app.db.base import begin_immediate_if_sqlite
+    from app.fork.crud import speed_rules
+
+    async with TestSession() as db:
+        await begin_immediate_if_sqlite(db)
+        outcome = await speed_rules.absorb_personal(db, rule_id, dry_run=dry_run, now=now)
+        await db.commit()
+        return outcome
+
+
+async def read_rule(rule_id: int):
+    from app.fork.models.speed_rules import SpeedRule
+
+    async with TestSession() as db:
+        return (await db.execute(select(SpeedRule).where(SpeedRule.id == rule_id))).scalar_one_or_none()
+
+
+async def rule_member_ids(rule_id: int) -> set[int]:
+    from app.fork.models.speed_rules import SpeedRuleMember
+
+    async with TestSession() as db:
+        rows = await db.execute(select(SpeedRuleMember.user_id).where(SpeedRuleMember.rule_id == rule_id))
+        return set(rows.scalars().all())
+
+
+async def group_cap_revisions(user_ids) -> dict[int, int]:
+    from app.fork.models.speed_rules import UserSpeedGroupCap
+
+    async with TestSession() as db:
+        rows = await db.execute(
+            select(UserSpeedGroupCap.user_id, UserSpeedGroupCap.cap_revision).where(
+                UserSpeedGroupCap.user_id.in_(list(user_ids))
+            )
+        )
+        return dict(rows.all())
+
+
+async def bump_counter() -> int:
+    from app.fork.crud.speed import lock_commit_counter, next_commit_revision
+
+    async with TestSession() as db:
+        await lock_commit_counter(db)
+        revision = await next_commit_revision(db)
+        await db.commit()
+        return revision
+
+
+async def read_counter() -> int:
+    from app.fork.crud.speed import read_commit_revision
+
+    async with TestSession() as db:
+        return await read_commit_revision(db)
+
+
+async def read_marker() -> int:
+    from app.fork.crud.speed_rules import read_fanout
+
+    async with TestSession() as db:
+        return await read_fanout(db)
+
+
+async def cap_status(node_ids, user_ids) -> dict:
+    from app.fork.models.speed import PerNodeCapStatus
+
+    async with TestSession() as db:
+        rows = await db.execute(
+            select(PerNodeCapStatus).where(
+                PerNodeCapStatus.node_id.in_(list(node_ids)), PerNodeCapStatus.user_id.in_(list(user_ids))
+            )
+        )
+        return {(row.node_id, row.user_id): row for row in rows.scalars()}
+
+
+async def group_cap_applied(node_id: int, user_id: int) -> bool:
+    from app.fork.crud.speed import rule_states
+    from app.fork.models.speed import CapState, PerNodeCapStatus
+    from app.fork.models.speed_rules import SpeedRuleMember, UserSpeedGroupCap
+
+    async with TestSession() as db:
+        states = await rule_states(db)
+        revision = (
+            await db.execute(select(UserSpeedGroupCap.cap_revision).where(UserSpeedGroupCap.user_id == user_id))
+        ).scalar()
+        rule_ids = (
+            (await db.execute(select(SpeedRuleMember.rule_id).where(SpeedRuleMember.user_id == user_id)))
+            .scalars()
+            .all()
+        )
+        row = (
+            await db.execute(
+                select(PerNodeCapStatus).where(PerNodeCapStatus.node_id == node_id, PerNodeCapStatus.user_id == user_id)
+            )
+        ).scalar_one_or_none()
+    if revision is None:
+        return row is None
+    covered = any(
+        rule_id in states and states[rule_id].live and states[rule_id].covers(node_id) for rule_id in rule_ids
+    )
+    if covered:
+        return row is not None and row.state != CapState.not_supported and row.confirmed_revision >= revision
+    return row is None or row.confirmed_revision >= revision
+
+
+class RuleWorld:
+    def __init__(self, fleet):
+        self.fleet = fleet
+        self.rule_ids: list[int] = []
+        self.group_ids: list[int] = []
+
+    async def users(self, count: int, group_id: int | None = None) -> list[int]:
+        ids = await seed_users(count)
+        self.fleet.user_ids.extend(ids)
+        if group_id is not None and ids:
+            await join_group(group_id, ids)
+        return ids
+
+    async def nodes(self, count: int) -> list[int]:
+        ids = await seed_nodes(count)
+        self.fleet.node_ids.extend(ids)
+        return ids
+
+    async def level(self, down: int, up: int | None = None):
+        from app.fork.crud.speed import add_level
+
+        async with TestSession() as db:
+            level = await add_level(db, unique_name("rw"), down, up)
+            await db.commit()
+        self.fleet.level_ids.append(level.id)
+        return level
+
+    async def group(self) -> int:
+        group_id = await seed_group()
+        self.group_ids.append(group_id)
+        return group_id
+
+    async def rule(self, draft, now) -> int:
+        rule_id = await create_rule_row(draft, now)
+        self.rule_ids.append(rule_id)
+        return rule_id
+
+    def track(self, rule_id: int) -> int:
+        self.rule_ids.append(rule_id)
+        return rule_id
+
+    async def close(self) -> None:
+        await drop_rules(self.rule_ids)
+        await drop_groups(self.group_ids)
