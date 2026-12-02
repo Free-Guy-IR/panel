@@ -1071,7 +1071,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "nats-py", specifier = ">=2.16.0" },
     { name = "packaging", specifier = ">=26.3" },
-    { name = "pasarguard-node-bridge", git = "https://github.com/Free-Guy-IR/node_bridge_py?rev=7cd0d6dec7c56df4b368c506dd5bf8e64a74684b" },
+    { name = "pasarguard-node-bridge", git = "https://github.com/Free-Guy-IR/node_bridge_py?rev=bac2467d2128aabd79c18fb6bff604f3e524ce53" },
     { name = "psutil", specifier = ">=7.2.2" },
     { name = "pydantic", specifier = ">=2.13.5" },
     { name = "pydantic-settings", specifier = ">=2.16.2" },
@@ -1105,8 +1105,8 @@ dev = [
 
 [[package]]
 name = "pasarguard-node-bridge"
-version = "0.11.2+singbox.2"
-source = { git = "https://github.com/Free-Guy-IR/node_bridge_py?rev=7cd0d6dec7c56df4b368c506dd5bf8e64a74684b#7cd0d6dec7c56df4b368c506dd5bf8e64a74684b" }
+version = "0.11.2+4"
+source = { git = "https://github.com/Free-Guy-IR/node_bridge_py?rev=bac2467d2128aabd79c18fb6bff604f3e524ce53#bac2467d2128aabd79c18fb6bff604f3e524ce53" }
 dependencies = [
     { name = "aiohttp" },
     { name = "aiohttp-socks" },

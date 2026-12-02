@@ -113,4 +113,4 @@ dev = [
 constraint-dependencies = ["anyio>=4.14.2", "opentelemetry-api>=1.45.2"]
 
 [tool.uv.sources]
-pasarguard-node-bridge = { git = "https://github.com/Free-Guy-IR/node_bridge_py", rev = "7cd0d6dec7c56df4b368c506dd5bf8e64a74684b" }
+pasarguard-node-bridge = { git = "https://github.com/Free-Guy-IR/node_bridge_py", rev = "bac2467d2128aabd79c18fb6bff604f3e524ce53" }
