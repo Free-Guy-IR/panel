@@ -5,6 +5,7 @@ import sqlite3
 import time
 from unittest.mock import patch
 
+import pytest
 from PasarGuardNodeBridge import Health, NodeAPIError
 from PasarGuardNodeBridge.grpclib import Node as GrpcNode
 from PasarGuardNodeBridge.storage import InMemoryUserSyncStore
@@ -59,25 +60,38 @@ def _start_rounds() -> None:
     speed_reconcile._reconcile_tasks.append(asyncio.create_task(speed_reconcile._reconcile_forever()))
 
 
-def _lead_the_jobs(monkeypatch) -> None:
-    monkeypatch.setattr(speed_reconcile, "needs_job_leader", lambda: True)
-    monkeypatch.setattr(speed_reconcile, "is_job_leader", lambda: True)
+def _own_the_reconcile(monkeypatch, leader_needed: bool) -> None:
+    monkeypatch.setattr(speed_reconcile, "needs_job_leader", lambda: leader_needed)
+    monkeypatch.setattr(speed_reconcile, "is_job_leader", lambda: leader_needed)
 
 
-async def test_a_node_stuck_behind_its_bridge_lock_does_not_hold_back_the_others(fleet, monkeypatch):
+def _newest_revision(request) -> int:
+    return max(revision for *_, revision in request[0])
+
+
+@pytest.mark.parametrize("leader_needed", [False, True], ids=["one-worker", "job-leader"])
+@pytest.mark.parametrize("stuck_in", ["snapshot", "pending"])
+async def test_a_node_stuck_behind_its_bridge_lock_does_not_hold_back_the_others(
+    fleet, monkeypatch, stuck_in, leader_needed
+):
     (user_id,) = await _users(fleet, 1)
     stuck_id, other_id = await _nodes(fleet, 2)
     stuck = _bridge_node(_closed_port())
     await stuck.set_health(Health.HEALTHY)
     other = SpeedNode()
     fleet.install({stuck_id: stuck, other_id: other})
+    if stuck_in == "pending":
+        fleet.reconciled(stuck_id)
+        fleet.reconciled(other_id)
     await _assign(user_id, await _level(fleet, 10))
     _fast_rounds(monkeypatch)
-    _lead_the_jobs(monkeypatch)
+    _own_the_reconcile(monkeypatch, leader_needed)
     await stuck._node_lock.acquire()
     _start_rounds()
     try:
         served = await _eventually(lambda: other.requests, 3.0)
+        await _assign(user_id, await _level(fleet, 20))
+        served_again = await _eventually(lambda: len(other.requests) > 1, 3.0)
         stuck_still_in_its_round = speed_push._state.lock(stuck_id).locked()
     finally:
         await speed_reconcile.stop_speed_reconcile()
@@ -86,8 +100,10 @@ async def test_a_node_stuck_behind_its_bridge_lock_does_not_hold_back_the_others
         await stuck._json_client.close()
 
     assert served
+    assert served_again
     assert stuck_still_in_its_round
-    assert other.requests[0][1] is True
+    assert other.requests[0][1] is (stuck_in == "snapshot")
+    assert _newest_revision(other.requests[1]) > _newest_revision(other.requests[0])
 
 
 async def test_a_bridge_lock_held_past_the_send_deadline_fails_the_send_instead_of_the_round(fleet, monkeypatch):
