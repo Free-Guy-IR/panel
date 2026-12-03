@@ -117,6 +117,15 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
+async def free_port_no_node_row_uses() -> int:
+    async with Session() as session:
+        taken = set((await session.execute(select(Node.port).where(Node.address == "127.0.0.1"))).scalars())
+    port = free_port()
+    while port in taken:
+        port = free_port()
+    return port
+
+
 async def seed_rest_node(server_ca: str, port: int) -> Node:
     async with Session() as session:
         row = Node(
@@ -148,7 +157,7 @@ async def delete_while_down_then_drain_once_up(monkeypatch, tmp_path) -> RestNod
         monkeypatch.setattr(module, "needs_shared_bridge_memory", lambda: False)
     await forget_every_owed_stop()
     server_ca, context = _tls(tmp_path)
-    port = free_port()
+    port = await free_port_no_node_row_uses()
     row = await seed_rest_node(server_ca, port)
 
     await delete(row, bulk=False)
