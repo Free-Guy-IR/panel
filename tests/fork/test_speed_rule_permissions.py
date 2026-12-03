@@ -2,6 +2,7 @@ import pytest
 from fastapi import status
 
 from app.fork.operation import speed_push
+from tests.api.helpers import create_core, delete_core
 from tests.fork.speed_rule_helpers import (
     GROUP_OUTSIDE_ACCESS,
     GROUPS_DENIED,
@@ -20,10 +21,12 @@ from tests.fork.speed_rule_helpers import (
     remove_rule,
     rule_body,
     rule_groups,
+    rule_nodes,
     stored_rule,
 )
 
 KNOWN_TAG = "VMess TCP"
+SECOND_TAG = "VMess Websocket"
 UNKNOWN_TAG = "no such entry point to probe"
 NODE_UPDATE_DENIED = "Permission denied: nodes.update"
 LIST_BY_NODES = {"nodes": {"read": True}}
@@ -39,6 +42,9 @@ WRITER_WITH_PICKERS = {
     "groups": {"read": True},
     "hosts": {"read": True},
 }
+RULE_MANAGER = {"nodes": {"update": True}, "groups": {"read": True}}
+NODE_SCOPE_DENIED = "Permission denied: limiting a speed rule to chosen nodes needs nodes.read_simple or nodes.read"
+TAG_SCOPE_DENIED = "Permission denied: limiting a speed rule to chosen entry points needs hosts.read"
 
 
 @pytest.fixture(autouse=True)
@@ -171,15 +177,18 @@ def test_a_server_scope_without_a_node_read_scope_is_refused_alike_for_existing_
             post_rule(admin.token, rule_body(level["id"], [group], scope={"node_ids": [node]})),
             post_rule(admin.token, rule_body(level["id"], [group], scope={"node_ids": [MISSING_ID]})),
             put_rule(admin.token, rule["id"], rule_body(level["id"], [group], scope={"node_ids": [node]})),
-            put_rule(admin.token, MISSING_ID, rule_body(level["id"], [group], scope={"node_ids": [MISSING_ID]})),
+            put_rule(admin.token, rule["id"], rule_body(level["id"], [group], scope={"node_ids": [MISSING_ID]})),
         ]
+        no_rule = put_rule(admin.token, MISSING_ID, rule_body(level["id"], [group], scope={"node_ids": [MISSING_ID]}))
 
         for answer in answers:
             world.keep(answer)
         assert [answer.status_code for answer in answers] == [status.HTTP_403_FORBIDDEN] * 4
         assert len({answer.text for answer in answers}) == 1
+        assert answers[0].json()["detail"] == NODE_SCOPE_DENIED
         assert str(node) not in answers[0].text
         assert str(MISSING_ID) not in answers[1].text
+        assert (no_rule.status_code, no_rule.json()["detail"]) == (status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
         _unchanged(rule)
     finally:
         admin.close()
@@ -337,3 +346,101 @@ def test_an_overlap_with_a_rule_the_admin_cannot_see_is_reported_without_naming_
             assert anonymous in answer["warnings"]
     finally:
         admin.close()
+
+
+def _scoped_body(level_id: int, group_id: int, name: str, nodes, tags, enabled: bool = True) -> dict:
+    scope = {}
+    if nodes is not None:
+        scope["node_ids"] = nodes
+    if tags is not None:
+        scope["inbound_tags"] = tags
+    return rule_body(level_id, [group_id], name=name, scope=scope, enabled=enabled)
+
+
+def test_a_rule_manager_without_the_pickers_pauses_and_resumes_a_scoped_rule_keeping_its_scope(access_token, world):
+    core = create_core(access_token)
+    try:
+        level = world.level()
+        group = world.group()
+        node = world.node()
+        rule = world.rule(level["id"], [group], scope={"node_ids": [node], "inbound_tags": [KNOWN_TAG]})
+        manager = LimitedAdmin(access_token, RULE_MANAGER)
+        try:
+            paused = put_rule(
+                manager.token,
+                rule["id"],
+                _scoped_body(level["id"], group, rule["name"], [node], [KNOWN_TAG], enabled=False),
+            )
+            resumed = put_rule(
+                manager.token,
+                rule["id"],
+                _scoped_body(level["id"], group, rule["name"], [node], [KNOWN_TAG], enabled=True),
+            )
+        finally:
+            manager.close()
+
+        assert paused.status_code == status.HTTP_200_OK, paused.text
+        assert (paused.json()["enabled"], paused.json()["active_applied"]) == (False, False)
+        assert resumed.status_code == status.HTTP_200_OK, resumed.text
+        assert (resumed.json()["enabled"], resumed.json()["active_applied"]) == (True, True)
+        assert resumed.json()["scope"] == {"node_ids": [node], "inbound_tags": [KNOWN_TAG]}
+        stored = stored_rule(rule["id"])
+        assert (stored.nodes_limited, stored.inbound_tags) == (True, [KNOWN_TAG])
+        assert rule_nodes(rule["id"]) == {node}
+    finally:
+        delete_core(access_token, core["id"])
+
+
+def test_adding_a_server_or_a_config_still_needs_its_picker_and_new_unknown_ones_are_refused(access_token, world):
+    core = create_core(access_token)
+    try:
+        level = world.level()
+        group = world.group()
+        node = world.node()
+        other = world.node()
+        rule = world.rule(level["id"], [group], scope={"node_ids": [node], "inbound_tags": [KNOWN_TAG]})
+
+        def body(nodes, tags):
+            return _scoped_body(level["id"], group, rule["name"], nodes, tags)
+
+        manager = LimitedAdmin(access_token, RULE_MANAGER)
+        try:
+            new_tags = [
+                put_rule(manager.token, rule["id"], body([node], [KNOWN_TAG, SECOND_TAG])),
+                put_rule(manager.token, rule["id"], body([node], [KNOWN_TAG, UNKNOWN_TAG])),
+                put_rule(manager.token, rule["id"], body([node], None)),
+            ]
+            new_nodes = [
+                put_rule(manager.token, rule["id"], body([node, other], [KNOWN_TAG])),
+                put_rule(manager.token, rule["id"], body([node, MISSING_ID], [KNOWN_TAG])),
+                put_rule(manager.token, rule["id"], body(None, [KNOWN_TAG])),
+            ]
+        finally:
+            manager.close()
+        unknown = put_rule(access_token, rule["id"], body([node], [KNOWN_TAG, UNKNOWN_TAG]))
+        missing = put_rule(access_token, rule["id"], body([node, MISSING_ID], [KNOWN_TAG]))
+        unchanged = stored_rule(rule["id"])
+        unchanged_nodes = rule_nodes(rule["id"])
+        added = put_rule(access_token, rule["id"], body([node, other], [SECOND_TAG, KNOWN_TAG]))
+
+        _same_refusal(new_tags, status.HTTP_403_FORBIDDEN, TAG_SCOPE_DENIED)
+        _same_refusal(new_nodes, status.HTTP_403_FORBIDDEN, NODE_SCOPE_DENIED)
+        assert all(UNKNOWN_TAG not in answer.text and SECOND_TAG not in answer.text for answer in new_tags)
+        assert all(str(MISSING_ID) not in answer.text and str(other) not in answer.text for answer in new_nodes)
+        assert (unknown.status_code, unknown.json()["detail"]) == (
+            status.HTTP_400_BAD_REQUEST,
+            f"Unknown inbound tag: {UNKNOWN_TAG}",
+        )
+        assert (missing.status_code, missing.json()["detail"]) == (
+            status.HTTP_404_NOT_FOUND,
+            f"Node not found: {MISSING_ID}",
+        )
+        assert (unchanged.inbound_tags, unchanged_nodes) == ([KNOWN_TAG], {node})
+        assert added.status_code == status.HTTP_200_OK, added.text
+        assert added.json()["scope"] == {
+            "node_ids": sorted([node, other]),
+            "inbound_tags": sorted([KNOWN_TAG, SECOND_TAG]),
+        }
+        assert rule_nodes(rule["id"]) == {node, other}
+    finally:
+        delete_core(access_token, core["id"])

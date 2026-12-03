@@ -1,17 +1,18 @@
+import asyncio
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.core.manager import core_manager
 from app.db import AsyncSession, get_db
 from app.db.base import begin_immediate_if_sqlite
 from app.db.models import Group, Node
 from app.fork.crud import speed as speed_crud, speed_rules as rules_crud
-from app.fork.models.speed_rules import MAX_SPEED_RULES, SpeedRule, speed_rule_groups
+from app.fork.models.speed_rules import MAX_SPEED_RULES, SpeedRule, speed_rule_groups, speed_rule_nodes
 from app.fork.operation import speed_push
 from app.fork.routers.speed import NODE_PICKER_SCOPES, _may, _refuse, as_utc
 from app.fork.speed_rule_schemas import (
@@ -27,12 +28,17 @@ from app.fork.speed_rule_schemas import (
 )
 from app.fork.speed_schedule import describe, load_zone
 from app.fork.speed_schemas import SpeedScopeResponse
+from app.jobs.record_usages import _is_retriable_db_error
 from app.models.admin import AdminDetails
 from app.operation.permissions import get_allowed_group_ids, is_scope_all
 from app.routers.authentication import get_current, require_permission
 from app.utils import responses
+from app.utils.logger import get_logger
 
 router = APIRouter(tags=["Speed Rules"], prefix="/api/fork", responses={401: responses._401})
+logger = get_logger("speed-rules-api")
+
+type ScopeShape = tuple[frozenset[int] | None, tuple[str, ...] | None]
 
 LIST_SCOPES = (("nodes", "read"), ("users", "read"))
 GROUP_READ_SCOPES = (("groups", "read_simple"), ("groups", "read"))
@@ -50,6 +56,10 @@ GROUP_OUTSIDE_ACCESS = "Permission denied: a speed rule may only name groups thi
 NODE_SCOPE_DENIED = "Permission denied: limiting a speed rule to chosen nodes needs nodes.read_simple or nodes.read"
 TAG_SCOPE_DENIED = "Permission denied: limiting a speed rule to chosen entry points needs hosts.read"
 ABSORB_DENIED = "Permission denied: moving personal levels onto a rule needs users.update for all users"
+DATABASE_BUSY = "The database was busy; try again"
+WRITE_ATTEMPTS = 3
+RETRY_PAUSE_SECONDS = 0.05
+UNSCOPED: ScopeShape = (None, None)
 
 
 def panel_clock() -> datetime:
@@ -72,12 +82,24 @@ async def may_write_rules(admin: AdminDetails = Depends(require_permission("node
     return admin
 
 
-def _payload_refusal(payload: RulePayload, admin: AdminDetails) -> str | None:
+def _asked_scope(payload: RulePayload) -> ScopeShape:
     scope = payload.scope
-    if scope is not None and scope.node_ids is not None and not _may_any(admin, NODE_PICKER_SCOPES):
+    if scope is None:
+        return UNSCOPED
+    nodes = frozenset(scope.node_ids) if scope.node_ids is not None else None
+    tags = speed_crud.entry_points(scope.inbound_tags) if scope.inbound_tags is not None else None
+    return nodes, tags
+
+
+def _scope_refusal(asked: ScopeShape, stored: ScopeShape, admin: AdminDetails) -> str | None:
+    if asked[0] != stored[0] and not _may_any(admin, NODE_PICKER_SCOPES):
         return NODE_SCOPE_DENIED
-    if scope is not None and scope.inbound_tags is not None and not _may(admin, "hosts", "read"):
+    if asked[1] != stored[1] and not _may(admin, "hosts", "read"):
         return TAG_SCOPE_DENIED
+    return None
+
+
+def _group_refusal(payload: RulePayload, admin: AdminDetails) -> str | None:
     allowed = get_allowed_group_ids(admin)
     if allowed is not None and not set(payload.group_ids) <= set(allowed):
         return GROUP_OUTSIDE_ACCESS
@@ -137,32 +159,50 @@ async def _require_visible(db: AsyncSession, rule_id: int, admin: AdminDetails) 
         await _refuse(db, status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
 
 
-async def _scope(db: AsyncSession, payload: RulePayload) -> speed_crud.Scope:
-    scope = payload.scope
-    if scope is None:
-        return speed_crud.EVERYWHERE
+async def _stored_scope(db: AsyncSession, rule_id: int) -> ScopeShape:
+    row = (
+        await db.execute(
+            select(SpeedRule.nodes_limited, SpeedRule.inbound_tags).where(SpeedRule.id == rule_id).with_for_update()
+        )
+    ).one_or_none()
+    if row is None:
+        await _refuse(db, status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
+    nodes_limited, tags = row
     nodes = None
-    if scope.node_ids is not None:
-        missing = await _missing(db, Node, scope.node_ids)
+    if nodes_limited:
+        chosen = await db.execute(
+            select(speed_rule_nodes.c.node_id)
+            .join(Node, Node.id == speed_rule_nodes.c.node_id)
+            .where(speed_rule_nodes.c.rule_id == rule_id)
+        )
+        nodes = frozenset(chosen.scalars().all())
+    return nodes, speed_crud.entry_points(tags) if tags is not None else None
+
+
+async def _scope(db: AsyncSession, asked: ScopeShape, stored: ScopeShape) -> speed_crud.Scope:
+    nodes, tags = asked
+    added_nodes = sorted(nodes - (stored[0] or frozenset())) if nodes is not None else []
+    if added_nodes:
+        missing = await _missing(db, Node, added_nodes)
         if missing:
             await _refuse(db, status.HTTP_404_NOT_FOUND, f"{NODE_NOT_FOUND}: {_listing(missing)}")
-        nodes = frozenset(scope.node_ids)
-    tags = speed_crud.entry_points(scope.inbound_tags)
-    if tags:
+    kept_tags = set(stored[1] or ())
+    added_tags = [tag for tag in tags or () if tag not in kept_tags]
+    if added_tags:
         known = set(await core_manager.get_inbounds())
-        unknown = [tag for tag in tags if tag not in known]
+        unknown = [tag for tag in added_tags if tag not in known]
         if unknown:
             await _refuse(db, status.HTTP_400_BAD_REQUEST, f"{UNKNOWN_INBOUND_TAG}: {', '.join(unknown)}")
-    return speed_crud.Scope(nodes, tags)
+    return speed_crud.Scope(nodes, tags or ())
 
 
-async def _draft(db: AsyncSession, payload: RulePayload) -> rules_crud.RuleDraft:
+async def _draft(db: AsyncSession, payload: RulePayload, stored: ScopeShape) -> rules_crud.RuleDraft:
     if await speed_crud.get_level(db, payload.level_id) is None:
         await _refuse(db, status.HTTP_404_NOT_FOUND, LEVEL_NOT_FOUND)
     missing = await _missing(db, Group, payload.group_ids)
     if missing:
         await _refuse(db, status.HTTP_404_NOT_FOUND, f"{GROUP_NOT_FOUND}: {_listing(missing)}")
-    scope = await _scope(db, payload)
+    scope = await _scope(db, _asked_scope(payload), stored)
     schedule = payload.schedule.schedule()
     return rules_crud.RuleDraft(
         name=payload.name,
@@ -209,6 +249,26 @@ async def _save(db: AsyncSession, payload: RulePayload, write: Callable[[], Awai
         await _conflict(db, payload)
     speed_push.nudge_reconcile()
     return rule_id
+
+
+def _fault(error: DBAPIError) -> str:
+    return type(getattr(error, "orig", None) or error).__name__
+
+
+async def _retried[T](db: AsyncSession, operation: Callable[[], Awaitable[T]]) -> T:
+    for attempt in range(1, WRITE_ATTEMPTS + 1):
+        try:
+            return await operation()
+        except DBAPIError as error:
+            if not _is_retriable_db_error(error):
+                raise
+            await db.rollback()
+            if attempt == WRITE_ATTEMPTS:
+                logger.warning(f"a speed rule write gave up after {attempt} database conflicts ({_fault(error)})")
+                break
+            logger.warning(f"a speed rule write is redone after database conflict {attempt} ({_fault(error)})")
+            await asyncio.sleep(RETRY_PAUSE_SECONDS * attempt)
+    raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=DATABASE_BUSY)
 
 
 def _warning(warning: rules_crud.RuleWarning, visible: Collection[int] | None) -> RuleWarningResponse:
@@ -324,13 +384,17 @@ async def get_speed_rule(
 async def create_speed_rule(
     payload: RulePayload, db: AsyncSession = Depends(get_db), admin: AdminDetails = Depends(may_write_rules)
 ):
-    refusal = _payload_refusal(payload, admin)
+    refusal = _scope_refusal(_asked_scope(payload), UNSCOPED, admin) or _group_refusal(payload, admin)
     if refusal is not None:
         await _refuse(db, status.HTTP_403_FORBIDDEN, refusal)
     now = panel_clock()
-    await _lock(db)
-    draft = await _draft(db, payload)
-    rule_id = await _save(db, payload, lambda: rules_crud.create_rule(db, draft, now))
+
+    async def write() -> int:
+        await _lock(db)
+        draft = await _draft(db, payload, UNSCOPED)
+        return await _save(db, payload, lambda: rules_crud.create_rule(db, draft, now))
+
+    rule_id = await _retried(db, write)
     return await _answer(db, rule_id, now, admin)
 
 
@@ -341,14 +405,23 @@ async def edit_speed_rule(
     db: AsyncSession = Depends(get_db),
     admin: AdminDetails = Depends(may_write_rules),
 ):
-    refusal = _payload_refusal(payload, admin)
+    refusal = _group_refusal(payload, admin)
     if refusal is not None:
         await _refuse(db, status.HTTP_403_FORBIDDEN, refusal)
     now = panel_clock()
-    await _lock(db)
-    await _require_visible(db, rule_id, admin)
-    draft = await _draft(db, payload)
-    await _save(db, payload, lambda: rules_crud.update_rule(db, rule_id, draft, now))
+    asked = _asked_scope(payload)
+
+    async def write() -> int:
+        await _lock(db)
+        await _require_visible(db, rule_id, admin)
+        stored = await _stored_scope(db, rule_id)
+        scope_refusal = _scope_refusal(asked, stored, admin)
+        if scope_refusal is not None:
+            await _refuse(db, status.HTTP_403_FORBIDDEN, scope_refusal)
+        draft = await _draft(db, payload, stored)
+        return await _save(db, payload, lambda: rules_crud.update_rule(db, rule_id, draft, now))
+
+    await _retried(db, write)
     return await _answer(db, rule_id, now, admin)
 
 
@@ -356,13 +429,17 @@ async def edit_speed_rule(
 async def delete_speed_rule(
     rule_id: int, db: AsyncSession = Depends(get_db), admin: AdminDetails = Depends(may_write_rules)
 ):
-    await _lock(db)
-    await _require_visible(db, rule_id, admin)
-    try:
-        await rules_crud.delete_rule(db, rule_id)
-        await db.commit()
-    except rules_crud.RuleNotFound:
-        await _refuse(db, status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
+
+    async def write() -> None:
+        await _lock(db)
+        await _require_visible(db, rule_id, admin)
+        try:
+            await rules_crud.delete_rule(db, rule_id)
+            await db.commit()
+        except rules_crud.RuleNotFound:
+            await _refuse(db, status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
+
+    await _retried(db, write)
     speed_push.nudge_reconcile()
     return {"id": rule_id}
 
@@ -378,16 +455,21 @@ async def absorb_into_speed_rule(
     if refusal is not None:
         await _refuse(db, status.HTTP_403_FORBIDDEN, refusal)
     now = panel_clock()
-    await _lock(db)
-    await _require_visible(db, rule_id, admin)
-    try:
-        outcome = await rules_crud.absorb_personal(db, rule_id, dry_run=payload.dry_run, now=now)
-        if payload.dry_run:
-            await db.rollback()
-        else:
-            await db.commit()
-    except rules_crud.RuleNotFound:
-        await _refuse(db, status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
+
+    async def write() -> rules_crud.AbsorbOutcome:
+        await _lock(db)
+        await _require_visible(db, rule_id, admin)
+        try:
+            outcome = await rules_crud.absorb_personal(db, rule_id, dry_run=payload.dry_run, now=now)
+            if payload.dry_run:
+                await db.rollback()
+            else:
+                await db.commit()
+        except rules_crud.RuleNotFound:
+            await _refuse(db, status.HTTP_404_NOT_FOUND, RULE_NOT_FOUND)
+        return outcome
+
+    outcome = await _retried(db, write)
     if not payload.dry_run:
         speed_push.nudge_reconcile()
     return AbsorbResult(

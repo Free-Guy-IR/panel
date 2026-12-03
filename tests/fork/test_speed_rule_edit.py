@@ -13,6 +13,8 @@ from app.node import sync as node_sync
 from app.node.user import node_payload_signature
 from tests.a1_bridge_harness import concurrent_sessions
 from tests.api import TestSession
+from tests.api.helpers import create_core, delete_core, unique_name
+from tests.api.sample_data import XRAY_CONFIG
 from tests.fork.speed_helpers import commit_revision
 from tests.fork.speed_rule_helpers import (
     EVERY_DAY,
@@ -280,3 +282,34 @@ def test_two_racing_edits_leave_the_rule_equal_to_one_of_them_never_a_mix(access
     expected_schedule = "window" if winner is bodies[1] else "always"
     assert stored.schedule_mode == expected_schedule
     assert members(rule["id"]) == ({on_left["id"]} if winner is bodies[0] else {on_right["id"]})
+
+
+def _core_serving(access_token: str, tag: str) -> dict:
+    template = next(inbound for inbound in XRAY_CONFIG["inbounds"] if inbound["tag"] == "VMess TCP")
+    return create_core(access_token, config={**XRAY_CONFIG, "inbounds": [{**template, "tag": tag}]}, fallbacks=[])
+
+
+def test_a_rule_whose_config_disappeared_can_still_be_paused_and_resumed_and_keeps_it(access_token, world):
+    tag = unique_name("gone-inbound")
+    level = world.level()
+    group = world.group()
+    world.user(group)
+    core = _core_serving(access_token, tag)
+    try:
+        rule = world.rule(level["id"], [group], scope={"inbound_tags": [tag]})
+    finally:
+        delete_core(access_token, core["id"])
+
+    def body(enabled: bool) -> dict:
+        return rule_body(level["id"], [group], name=rule["name"], scope={"inbound_tags": [tag]}, enabled=enabled)
+
+    paused = put_rule(access_token, rule["id"], body(False))
+    resumed = put_rule(access_token, rule["id"], body(True))
+
+    assert paused.status_code == status.HTTP_200_OK, paused.text
+    assert (paused.json()["enabled"], paused.json()["active_applied"]) == (False, False)
+    assert resumed.status_code == status.HTTP_200_OK, resumed.text
+    assert (resumed.json()["enabled"], resumed.json()["active_applied"]) == (True, True)
+    assert resumed.json()["scope"] == {"node_ids": None, "inbound_tags": [tag]}
+    assert {"kind": "unknown_tags", "rule_id": None, "node_ids": None, "tags": [tag]} in resumed.json()["warnings"]
+    assert stored_rule(rule["id"]).inbound_tags == [tag]
