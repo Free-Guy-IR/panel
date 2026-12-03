@@ -595,6 +595,7 @@ class Model:
         elif node.seen:
             self.delivered = True
             node.apply(self.rng.choice(node.seen))
+            self.previous = None
         return f"node {node_id} fault {kind}"
 
     async def reconnect(self) -> str:
