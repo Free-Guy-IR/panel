@@ -392,6 +392,7 @@ async def _heal(node_id: int, pg_node) -> DeliveryResult:
 
 async def _send_snapshot(node_id: int, pg_node) -> DeliveryResult:
     async with _state.database, GetDB() as db:
+        await speed_crud.read_consistently(db)
         snapshot_revision, entries = await speed_crud.speed_snapshot(db, node_id)
     return await _replace_all(node_id, pg_node, snapshot_revision, entries)
 
@@ -494,6 +495,7 @@ async def cancel_pushes() -> None:
 
 async def _pending(node_id: int) -> list[SpeedEntry]:
     async with _state.database, GetDB() as db:
+        await speed_crud.read_consistently(db)
         return await speed_crud.pending_for_node(db, node_id, utcnow(), SCOPED_CHUNK)
 
 

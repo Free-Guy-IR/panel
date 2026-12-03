@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime as dt, timedelta as td
 from enum import StrEnum
 
-from sqlalchemy import and_, delete, false, func, insert, not_, or_, select, update
+from sqlalchemy import and_, delete, false, func, insert, not_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -219,6 +219,13 @@ def _counter_filter():
 async def read_commit_revision(db: AsyncSession) -> int:
     value = (await db.execute(select(SpeedCommitCounter.value).where(_counter_filter()))).scalar()
     return value or 0
+
+
+async def read_consistently(db: AsyncSession) -> None:
+    if db.get_bind().dialect.name == "sqlite":
+        await db.execute(text("BEGIN"))
+        return
+    await db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
 
 
 async def lock_commit_counter(db: AsyncSession) -> None:
