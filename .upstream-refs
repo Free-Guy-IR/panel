@@ -27,6 +27,7 @@ c8bfc9e1e949a6612233872023e550f37d22d0ab upstream/dependabot/uv/dev/sqlalchemy-a
 3de496c0129d72440d9d59b0756e119b3b649629 upstream/dependabot/uv/dev/sse-starlette-3.6.0
 b3059a947d8a7d459dace44a0d5511475a91e84c upstream/dependabot/uv/dev/sse-starlette-3.7.0
 a08f3306e23fad7c68f4b007526af7fed6ebc214 upstream/dependabot/uv/dev/typer-0.28.0
+f13b9b659c9a782c64e0c05f9c14d7ff2ccde0a8 upstream/dependabot/uv/dev/typer-0.29.3
 30b9f2d176cdaf3713493c8520ffaa386d96ba93 upstream/dependabot/uv/dev/uvloop-0.23.0
 d3fdded8243273e754f18b993dc3efdcec36d24a upstream/dependabot/uv/idna-3.15
 cfdce3765ee7ad7cb46782ba00fa360d0c7134ed upstream/dependabot/uv/pyasn1-0.6.5
@@ -50,6 +51,7 @@ f936134cb19783a0871243d4904c088722b9ec26 upstream/deprecated-apis
 9e68477be17616a46f863249a675831268123244 upstream/dev
 a2fb3139b9bd038cbbb6f613d8c40c1f96fb8361 upstream/dev
 a37160de3b3d4a9fb02cbc3080aee3e13966cae9 upstream/dev
+a920474b29ffe146a3ea5ac5eeda364d4834023d upstream/dev
 abbe5446a2363027a3dab6387ce32e85e450f484 upstream/dev
 ae8681539d7482b0aa20452ef4062087fcf095db upstream/dev
 b92a0780c98941de7227fc8d0303b5065d9f2546 upstream/dev
