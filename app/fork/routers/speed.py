@@ -327,6 +327,7 @@ async def assign_speed_level(
     user_id, name = db_user.id, db_user.username
     scope = await _requested_scope(db, payload.scope, admin) if payload.level_id is not None else speed_crud.EVERYWHERE
     await begin_immediate_if_sqlite(db)
+    await speed_crud.lock_commit_counter(db)
     await lock_user_rows(db, [user_id])
     level = None
     if payload.level_id is not None:
