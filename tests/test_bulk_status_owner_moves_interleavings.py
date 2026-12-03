@@ -26,7 +26,6 @@ pytestmark = pytest.mark.skipif(
 
 OWNER = AdminDetails(id=None, username="owner", role=AdminRoleData(id=1, name="owner", is_owner=True))
 HOLD_SECONDS = 0.4
-STAGGER_SECONDS = 0.1
 BOUND = 120
 SHIFT_SECONDS = 7200
 
@@ -45,15 +44,24 @@ async def quiet(monkeypatch: pytest.MonkeyPatch):
     await settings_module.refresh_caches()
 
 
-def _hold_after(monkeypatch, module, name: str) -> None:
+def _hold_after(monkeypatch, module, name: str) -> asyncio.Event:
     real = getattr(module, name)
+    holding = asyncio.Event()
 
     async def hold(*args, **kwargs):
         result = await real(*args, **kwargs)
+        holding.set()
         await asyncio.sleep(HOLD_SECONDS)
         return result
 
     monkeypatch.setattr(module, name, hold)
+    return holding
+
+
+async def _until_holding(holding: asyncio.Event, leader: asyncio.Task) -> None:
+    waiter = asyncio.create_task(holding.wait())
+    await asyncio.wait({waiter, leader}, timeout=BOUND, return_when=asyncio.FIRST_COMPLETED)
+    waiter.cancel()
 
 
 async def _seed(recorder_db) -> SimpleNamespace:
@@ -117,8 +125,10 @@ async def test_a_bulk_status_change_and_users_moved_into_its_admin_both_commit_w
     monkeypatch: pytest.MonkeyPatch, recorder_db, mover, first
 ):
     seed = await _seed(recorder_db)
-    _hold_after(monkeypatch, bulk_crud, "_lock_bulk_targets")
-    _hold_after(monkeypatch, user_crud, "lock_owner_rows")
+    holding = {
+        "bulk": _hold_after(monkeypatch, bulk_crud, "_lock_bulk_targets"),
+        "mover": _hold_after(monkeypatch, user_crud, "lock_owner_rows"),
+    }
 
     steps = {
         "bulk": _bulk_expire(recorder_db, seed.home),
@@ -128,11 +138,10 @@ async def test_a_bulk_status_change_and_users_moved_into_its_admin_both_commit_w
 
     outcomes: dict[str, str] = {}
     deadlocks_before = await _deadlocks()
-    tasks = []
-    for label in order:
-        tasks.append(asyncio.create_task(_run(label, steps[label], outcomes)))
-        await asyncio.sleep(STAGGER_SECONDS)
-    await asyncio.wait_for(asyncio.gather(*tasks), timeout=BOUND)
+    leader = asyncio.create_task(_run(order[0], steps[order[0]], outcomes))
+    await _until_holding(holding[order[0]], leader)
+    follower = asyncio.create_task(_run(order[1], steps[order[1]], outcomes))
+    await asyncio.wait_for(asyncio.gather(leader, follower), timeout=BOUND)
     await asyncio.sleep(1)
     deadlocks_after = await _deadlocks()
 
@@ -160,7 +169,7 @@ async def test_a_user_moved_out_of_the_admin_while_a_bulk_status_change_waits_ke
     async with recorder_db() as session:
         away_name = (await session.execute(select(Admin.username).where(Admin.id == seed.away))).scalar_one()
         expire_before = (await session.execute(select(User.expire).where(User.id == leaving))).scalar_one()
-    _hold_after(monkeypatch, user_crud, "lock_owner_rows")
+    mover_holding = _hold_after(monkeypatch, user_crud, "lock_owner_rows")
 
     steps = {
         "mover": _mover(recorder_db, mover, (leaving,), away_name),
@@ -168,11 +177,10 @@ async def test_a_user_moved_out_of_the_admin_while_a_bulk_status_change_waits_ke
     }
     outcomes: dict[str, str] = {}
     deadlocks_before = await _deadlocks()
-    tasks = []
-    for label in ("mover", "bulk"):
-        tasks.append(asyncio.create_task(_run(label, steps[label], outcomes)))
-        await asyncio.sleep(STAGGER_SECONDS)
-    await asyncio.wait_for(asyncio.gather(*tasks), timeout=BOUND)
+    mover_task = asyncio.create_task(_run("mover", steps["mover"], outcomes))
+    await _until_holding(mover_holding, mover_task)
+    bulk_task = asyncio.create_task(_run("bulk", steps["bulk"], outcomes))
+    await asyncio.wait_for(asyncio.gather(mover_task, bulk_task), timeout=BOUND)
     await asyncio.sleep(1)
     deadlocks_after = await _deadlocks()
 
