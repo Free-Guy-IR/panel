@@ -260,6 +260,29 @@ async def _record_chunk(node_id: int, chunk: list[Outcome], conn) -> None:
         await db.close()
 
 
+async def _forget_covered(node_id: int, snapshot_revision: int, listed: set[int], conn) -> None:
+    if conn.dialect.name == "sqlite":
+        await conn.execute(text("BEGIN IMMEDIATE"))
+    db = AsyncSession(bind=conn, expire_on_commit=False)
+    try:
+        await speed_crud.forget_covered_removals(db, node_id, snapshot_revision, listed, utcnow())
+        await db.flush()
+    finally:
+        await db.close()
+
+
+async def _forget(node_id: int, snapshot_revision: int, listed: set[int]) -> None:
+    from app.jobs.record_usages import run_in_retried_transaction
+
+    try:
+        async with _state.database:
+            await run_in_retried_transaction(partial(_forget_covered, node_id, snapshot_revision, listed))
+    except Exception as exc:
+        logger.warning(
+            f"node {node_id} took the speed-cap snapshot but its covered removals stay listed: {describe_error(exc)}"
+        )
+
+
 async def _record(node_id: int, outcomes: list[Outcome]) -> None:
     from app.jobs.record_usages import run_in_retried_transaction
 
@@ -415,14 +438,7 @@ async def _replace_all(node_id: int, pg_node, snapshot_revision: int, entries: S
         return DeliveryResult.transient
     _state.mark_reconciled(node_id, True, snapshot_revision)
     await _record(node_id, _answered(node_id, entries, response, snapshot_revision=snapshot_revision))
-    try:
-        async with _state.database, GetDB() as db:
-            await speed_crud.forget_covered_removals(db, node_id, snapshot_revision, listed, utcnow())
-            await db.commit()
-    except Exception as exc:
-        logger.warning(
-            f"node {node_id} took the speed-cap snapshot but its covered removals stay listed: {describe_error(exc)}"
-        )
+    await _forget(node_id, snapshot_revision, listed)
     return DeliveryResult.accepted
 
 
