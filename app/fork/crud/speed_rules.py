@@ -137,6 +137,7 @@ class _RuleClock:
     active: bool
     state_revision: int
     schedule: Schedule
+    decided_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -450,11 +451,23 @@ async def _personal_nodes(db: AsyncSession, user_ids: Sequence[int]) -> dict[int
     return found
 
 
+async def _live_members(db: AsyncSession, group_ids: Iterable[int]) -> set[int]:
+    statement = select(_memberships.c.user_id).where(_memberships.c.groups_id.in_(sorted(group_ids))).distinct()
+    return set((await db.execute(statement)).scalars().all())
+
+
 async def absorb_personal(db: AsyncSession, rule_id: int, *, dry_run: bool, now: datetime) -> AbsorbOutcome:
     await speed_crud.lock_commit_counter(db)
     rule = await _locked_rule(db, rule_id)
     rule_nodes = await _rule_nodes(db, rule_id)
-    assignments = await _assignments(db, sorted(await _members_of(db, rule_id)))
+    group_ids = await _rule_groups(db, rule_id)
+    stored = await _members_of(db, rule_id)
+    if dry_run:
+        members = await _live_members(db, group_ids)
+    else:
+        await _sync_members(db, rule_id, group_ids)
+        members = await _members_of(db, rule_id)
+    assignments = await _assignments(db, sorted(members))
     chosen = await _personal_nodes(db, sorted(assignments))
     wanted_tags = speed_crud.entry_points(rule.inbound_tags)
     matching = sorted(
@@ -467,9 +480,11 @@ async def absorb_personal(db: AsyncSession, rule_id: int, *, dry_run: bool, now:
     )
     active_now = _scheduled(rule, now)
     outcome = AbsorbOutcome(len(matching), len(assignments) - len(matching), active_now, not active_now, 0)
-    if dry_run or not matching:
+    changed = stored ^ members
+    if dry_run or not (matching or changed):
         return outcome
     revision = await speed_crud.next_commit_revision(db)
+    await _settle(db, changed, revision, now)
     for chunk in speed_crud.chunked(matching):
         await db.execute(delete(user_speed_nodes).where(user_speed_nodes.c.user_id.in_(chunk)))
         await db.execute(delete(_personal).where(_personal.c.user_id.in_(chunk)))
@@ -636,6 +651,14 @@ async def rule_views(
     return views
 
 
+def _as_utc(instant: datetime) -> datetime:
+    return instant.replace(tzinfo=UTC) if instant.tzinfo is None else instant.astimezone(UTC)
+
+
+def _latest(*instants: datetime | None) -> datetime | None:
+    return max((_as_utc(instant) for instant in instants if instant is not None), default=None)
+
+
 async def _rule_clocks(db: AsyncSession, *, for_update: bool = False) -> list[_RuleClock]:
     statement = select(
         _rules.c.id,
@@ -647,12 +670,20 @@ async def _rule_clocks(db: AsyncSession, *, for_update: bool = False) -> list[_R
         _rules.c.days_mask,
         _rules.c.timezone,
         _rules.c.enabled,
+        _rules.c.updated_at,
+        _rules.c.active_changed_at,
     ).order_by(_rules.c.id)
     if for_update:
         statement = statement.with_for_update()
     return [
-        _RuleClock(rule_id, bool(active), state_revision, Schedule(mode, start, end, days, zone, bool(enabled)))
-        for rule_id, active, state_revision, mode, start, end, days, zone, enabled in (
+        _RuleClock(
+            rule_id,
+            bool(active),
+            state_revision,
+            Schedule(mode, start, end, days, zone, bool(enabled)),
+            _latest(updated_at, active_changed_at),
+        )
+        for rule_id, active, state_revision, mode, start, end, days, zone, enabled, updated_at, active_changed_at in (
             await db.execute(statement)
         ).all()
     ]
@@ -670,6 +701,7 @@ def _warn_zone(clock: _RuleClock) -> None:
 
 
 def _due_toggles(clocks: Iterable[_RuleClock], now: datetime, *, warn: bool) -> dict[int, bool]:
+    moment = _as_utc(now)
     due: dict[int, bool] = {}
     for clock in clocks:
         if not clock.schedule.enabled:
@@ -682,6 +714,8 @@ def _due_toggles(clocks: Iterable[_RuleClock], now: datetime, *, warn: bool) -> 
             continue
         if warn:
             _warned_zones.pop(clock.rule_id, None)
+        if clock.decided_at is not None and clock.decided_at > moment:
+            continue
         if wanted != clock.active:
             due[clock.rule_id] = wanted
     return due

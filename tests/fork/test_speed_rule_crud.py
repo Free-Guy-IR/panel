@@ -4,12 +4,14 @@ from datetime import UTC
 import pytest
 from sqlalchemy import func, select, update
 
+from app.db.crud import bulk as bulk_crud
 from app.db.models import Node
 from app.fork.crud import speed as speed_crud, speed_rules as rules_crud
 from app.fork.crud.speed_rules import AbsorbOutcome, RuleWarning
 from app.fork.models.speed import CapState, PerNodeCapStatus, UserSpeedAssignment, user_speed_nodes
 from app.fork.models.speed_rules import MAX_SPEED_RULES, SpeedRule, speed_rule_groups, speed_rule_nodes
 from app.fork.operation import speed_push
+from app.models.group import BulkGroup
 from tests.api import TestSession
 from tests.api.helpers import unique_name
 from tests.fork.speed_helpers import (
@@ -508,3 +510,42 @@ async def test_overlaps_name_the_other_rule_and_the_nodes_they_share(world):
     assert list(limited) == [wide, narrow, twin]
     assert limited[wide].warnings == (overlap(narrow, (two,)), overlap(None, (one,)))
     assert limited[twin].warnings == (overlap(None, (one,)),)
+
+
+async def test_absorb_never_moves_a_member_who_left_the_rule_groups_before_the_refresh(world):
+    group = await world.group()
+    (node_id,) = await world.nodes(1)
+    node = SpeedNode()
+    world.fleet.install({node_id: node})
+    level = await world.level(20)
+    stays, leaver = await world.users(2, group)
+    for user_id in (stays, leaver):
+        await _personal(user_id, level)
+    rule_id = await world.rule(rule_draft(level.id, [group]), NOW)
+    await speed_push.run_speed_reconcile()
+    capped = {str(stays): (20 * MBIT, 0), str(leaver): (20 * MBIT, 0)}
+    assert {email: node.model.enforced().get(email) for email in capped} == capped
+    async with TestSession() as db:
+        await bulk_crud.remove_groups_from_users(db, BulkGroup(group_ids={group}, users={leaver}))
+        await db.commit()
+    counter = await read_counter()
+
+    preview = await absorb_into_rule(rule_id, dry_run=True, now=NOW)
+
+    assert (preview.matching, preview.differing, preview.moved) == (1, 0, 0)
+    assert await read_counter() == counter
+    assert await rule_member_ids(rule_id) == {stays, leaver}
+
+    moved = await absorb_into_rule(rule_id, dry_run=False, now=NOW)
+
+    revision = await read_counter()
+    assert (moved.matching, moved.moved) == (1, 1)
+    assert revision == counter + 1
+    assert await rule_member_ids(rule_id) == {stays}
+    assert set(await _personal_rows([stays, leaver])) == {leaver}
+    assert await group_cap_revisions([stays, leaver]) == {stays: revision}
+    assert (await rules_crud.refresh(NOW)).revision is None
+
+    await speed_push.run_speed_reconcile()
+
+    assert {email: node.model.enforced().get(email) for email in capped} == capped

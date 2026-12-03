@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import logging
 from datetime import UTC
@@ -320,3 +321,50 @@ async def test_a_boundary_sends_no_user_sync_and_keeps_every_member_payload_iden
 
     assert await signatures() == before
     assert dispatched == []
+
+
+async def test_a_refresh_whose_clock_was_read_before_a_rule_write_never_reverts_that_write(world):
+    group = await world.group()
+    members = await world.users(3, group)
+    emails = {str(user_id) for user_id in members}
+    (node_id,) = await world.nodes(1)
+    node = SpeedNode()
+    world.fleet.install({node_id: node})
+    level = await world.level(20)
+    database = speed_push._state.database
+    await database.acquire()
+    try:
+        stale = asyncio.create_task(rules_crud.refresh(local_instant(2026, 12, 2, 7, 59, 58)))
+        await asyncio.sleep(0.05)
+        rule_id = await world.rule(rule_draft(level.id, [group], window=WINDOW), local_instant(2026, 12, 2, 8, 0, 2))
+        created = await read_counter()
+    finally:
+        database.release()
+
+    summary = await stale
+
+    assert summary.revision is None
+    assert await read_counter() == created
+    assert (await read_rule(rule_id)).active is True
+
+    await _round(local_instant(2026, 12, 2, 8, 0, 5))
+
+    assert await read_counter() == created
+    assert _enforced(node, emails) == {email: (20 * MBIT, 0) for email in emails}
+
+
+async def test_two_leaders_whose_clocks_straddle_a_boundary_switch_the_rule_once(world):
+    group = await world.group()
+    members = await world.users(2, group)
+    level = await world.level(20)
+    rule_id = await world.rule(rule_draft(level.id, [group], window=WINDOW), BEFORE)
+    before = await read_counter()
+
+    later = await rules_crud.refresh(local_instant(2026, 12, 2, 8, 0, 1))
+    earlier = await rules_crud.refresh(local_instant(2026, 12, 2, 7, 59, 59))
+
+    assert later.toggled_rule_ids == (rule_id,)
+    assert earlier.revision is None
+    assert await read_counter() == before + 1 == later.revision
+    assert (await read_rule(rule_id)).active is True
+    assert await group_cap_revisions(members) == {user_id: later.revision for user_id in members}
