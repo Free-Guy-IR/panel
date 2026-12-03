@@ -364,6 +364,7 @@ def test_a_rule_manager_without_the_pickers_pauses_and_resumes_a_scoped_rule_kee
         group = world.group()
         node = world.node()
         rule = world.rule(level["id"], [group], scope={"node_ids": [node], "inbound_tags": [KNOWN_TAG]})
+        tagged = world.rule(level["id"], [group], scope={"inbound_tags": [KNOWN_TAG]})
         manager = LimitedAdmin(access_token, RULE_MANAGER)
         try:
             paused = put_rule(
@@ -376,9 +377,17 @@ def test_a_rule_manager_without_the_pickers_pauses_and_resumes_a_scoped_rule_kee
                 rule["id"],
                 _scoped_body(level["id"], group, rule["name"], [node], [KNOWN_TAG], enabled=True),
             )
+            tagged_paused = put_rule(
+                manager.token,
+                tagged["id"],
+                _scoped_body(level["id"], group, tagged["name"], None, [KNOWN_TAG], enabled=False),
+            )
         finally:
             manager.close()
 
+        assert tagged_paused.status_code == status.HTTP_200_OK, tagged_paused.text
+        assert tagged_paused.json()["scope"] == {"node_ids": None, "inbound_tags": [KNOWN_TAG]}
+        assert (tagged_paused.json()["enabled"], stored_rule(tagged["id"]).inbound_tags) == (False, [KNOWN_TAG])
         assert paused.status_code == status.HTTP_200_OK, paused.text
         assert (paused.json()["enabled"], paused.json()["active_applied"]) == (False, False)
         assert resumed.status_code == status.HTTP_200_OK, resumed.text

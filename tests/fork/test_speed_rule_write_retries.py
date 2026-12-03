@@ -1,3 +1,4 @@
+import sqlite3
 from contextlib import contextmanager
 
 import pytest
@@ -32,6 +33,8 @@ except ImportError:
 
 
 DEADLOCK = (1213, "Deadlock found when trying to get lock; try restarting transaction")
+LOCK_WAIT = (1205, "Lock wait timeout exceeded; try restarting transaction")
+SQLITE_LOCKED = "database is locked"
 DENIED = (1142, "UPDATE command denied to user 'pasarguard'@'localhost' for table 'fork_speed_commit_counter'")
 DATABASE_BUSY = "The database was busy; try again"
 DATABASE_UNAVAILABLE = "Database temporarily unavailable"
@@ -52,8 +55,14 @@ def world(access_token):
         holder.close()
 
 
+def _driver_error(fault: tuple[int, str] | str) -> Exception:
+    if isinstance(fault, str):
+        return sqlite3.OperationalError(fault)
+    return DriverOperationalError(*fault)
+
+
 @contextmanager
-def failing_bumps(fault: tuple[int, str], failures: int):
+def failing_bumps(fault: tuple[int, str] | str, failures: int):
     seen = {"bumps": 0, "failed": 0}
 
     def before_cursor_execute(conn, cursor, statement, parameters, context, executemany):
@@ -62,7 +71,7 @@ def failing_bumps(fault: tuple[int, str], failures: int):
         seen["bumps"] += 1
         if seen["failed"] < failures:
             seen["failed"] += 1
-            raise OperationalError(statement, parameters, DriverOperationalError(*fault))
+            raise OperationalError(statement, parameters, _driver_error(fault))
 
     sync_engine = test_engine.sync_engine
     event.listen(sync_engine, "before_cursor_execute", before_cursor_execute)
@@ -72,14 +81,17 @@ def failing_bumps(fault: tuple[int, str], failures: int):
         event.remove(sync_engine, "before_cursor_execute", before_cursor_execute)
 
 
-def test_a_deadlocked_create_is_redone_and_lands_once_with_one_counter_step(access_token, world):
+@pytest.mark.parametrize(
+    "fault", [DEADLOCK, LOCK_WAIT, SQLITE_LOCKED], ids=["deadlock 1213", "lock wait 1205", "sqlite locked"]
+)
+def test_a_deadlocked_create_is_redone_and_lands_once_with_one_counter_step(access_token, world, fault):
     level = world.level()
     group = world.group()
     member = world.user(group)
     name = unique_name("redone")
     before = commit_revision()
 
-    with failing_bumps(DEADLOCK, 1) as seen:
+    with failing_bumps(fault, 1) as seen:
         created = post_rule(access_token, rule_body(level["id"], [group], name=name))
 
     world.keep(created)
