@@ -5,7 +5,10 @@ a23684b9d7cb4869104b38bb2d981c13d3f99939 upstream/dependabot/github_actions/dev/
 a35be6e8be91b215201c2515d027ac834f670992 upstream/dependabot/github_actions/dev/docker/login-action-4.8.0
 f327e0f06b71a2b61cde499a395bc30cf1bac333 upstream/dependabot/go_modules/dev/github.com/shirou/gopsutil/v4-4.26.11
 9208d106d1c96fa9480a71e265e6c1aee15361ec upstream/dependabot/go_modules/dev/golang.org/x/sys-0.50.0
+41d29c2f822839a007335c6f16d7e292833f7d48 upstream/dependabot/go_modules/dev/golang.org/x/sys-0.51.0
+b1ea6da88b5d2f2a1dc740247b699f7dfec620e2 upstream/dependabot/go_modules/dev/google.golang.org/grpc-1.86.0
 3fa41478012f1f4d264dc69bf2f25f8addfbc6b4 upstream/dev
+5a0edee79f04d4ef3fb3d2aa5e7275476ae367d7 upstream/dev
 739eab94a9343d9f0035baf7162796844109f4c4 upstream/dev
 7be885ff5410ac7fdb92fa21cf7901a416be5f05 upstream/dev
 9ccd2638c7feb65e62c5350fba38b94809554b50 upstream/dev
@@ -16,12 +19,15 @@ e03754dec4fca9371677eef49a33949e202de04c upstream/dev
 ebb0d02944bdf4f7166819d31466a224f0daf7e2 upstream/dev
 f58fce8fc8358315fb1f31eee4871fdbb0147a3d upstream/dev
 f72ac0efacdbbfa155a1d491cceb8ce4908eab13 upstream/dev
+5ad7cdb898c3320699fb4d1030459c8be7dedc7f upstream/docs/node-tls-self-signed
 d09e5064d02555735ee815c8483dc88c42a8f669 upstream/fix/xray-api
+ccf365c89d1cf8e4b0df91f09f5ebc3c12d45bd5 upstream/inbound-shadowsocks-method
 675bdaa24a3a67847f2094e518f1ae4d8460aa01 upstream/main
 739eab94a9343d9f0035baf7162796844109f4c4 upstream/main
 e9a9ba286413c404854b80c847b588b620426660 upstream/main
 b7442879ef0f67b692474e0e668d65f29df8de49 upstream/masque
 4eb26fbd00387c88a4bcaf5c1d9e9e8dc4604b62 upstream/pr-61
+6c3e79af08743f9abb5dbf2561716208bfa1c878 upstream/pref/optimize-hardware-usage
 72f7b4f0d0acde96cc642d2dd73defe5540921e6 upstream/refactor/inbound-map-storage
 70a7cc4ea711740bca676cc6a0317fa929394aa1 v0.0.1
 2071a5e75377be3f6929ab53e1e5238a807bb4d6 v0.0.10
