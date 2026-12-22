@@ -35,11 +35,11 @@
 ## Phase 1: Setup (MAIN, then owners)
 
 - [ ] T001 MAIN: create one worktree per owner from `release/v5.34.25`, so that parallel test runs never share `./test.db`:
-  - `git -C /Users/mohammadahadpor/Projects/pasarguard/panel worktree add /Users/mohammadahadpor/Projects/pasarguard/work/panel-v53425-pN -b release/v5.34.25-pN release/v5.34.25`, for N = 1..4.
+  - `git -C ~/Projects/pasarguard/panel worktree add ~/Projects/pasarguard/work/panel-v53425-pN -b release/v5.34.25-pN release/v5.34.25`, for N = 1..4.
   - Start one local PostgreSQL container and create the databases `testdb_p1` … `testdb_p4`.
   - Start one local MySQL container and create `testdb_p2_mysql`.
   - Each owner runs `make run-migration` against its database and records the baseline `TEST_FROM=local uv run pytest tests -q` summary line in its hand-off.
-- [X] T002 [P] P4: in `/Users/mohammadahadpor/Projects/pasarguard/work/panel-v53425-p4/dashboard`, run:
+- [X] T002 [P] P4: in `~/Projects/pasarguard/work/panel-v53425-p4/dashboard`, run:
   - `bun install --frozen-lockfile`.
   - `bun node_modules/typescript/bin/tsc --noEmit -p tsconfig.app.json | grep -c "error TS"`, and record the count. The expected baseline is 578.
   - `bun test src/features/subscriptions/components/subscription-settings-schema.test.ts`, which must pass.
